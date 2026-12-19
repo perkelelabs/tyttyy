@@ -359,6 +359,7 @@ fn attach_session(
             from_offset: 0,
             force_writer,
             want_snapshot: true,
+            client_key: String::new(),
         }
         .encode();
         write_frame(&mut *writer.lock(), tag, 2, &body).map_err(|e| e.to_string())?;
@@ -603,6 +604,7 @@ fn cmd_send(args: Vec<String>) -> Result<(), String> {
         from_offset: 0,
         force_writer: false,
         want_snapshot: false,
+        client_key: String::new(),
     }
     .encode();
     write_frame(&mut w, tag, 2, &body).map_err(|e| e.to_string())?;
@@ -776,6 +778,7 @@ fn cmd_tail(args: Vec<String>) -> Result<(), String> {
         from_offset: 0,
         force_writer: false,
         want_snapshot: false,
+        client_key: String::new(),
     }
     .encode();
     write_frame(&mut w, tag, 2, &body).map_err(|e| e.to_string())?;

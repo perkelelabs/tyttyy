@@ -1,6 +1,7 @@
 //! `pyttyd`: persistent headless terminal session daemon (holder + front).
 
 pub mod cli;
+pub mod crypto;
 pub mod front;
 pub mod holder;
 pub mod osc;
@@ -10,4 +11,5 @@ pub mod pty;
 pub mod ring;
 pub mod scope;
 pub mod state;
+pub mod udp;
 pub mod vt;

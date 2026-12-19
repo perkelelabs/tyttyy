@@ -32,7 +32,7 @@ Requests (client -> holder):
 |---|---|---|
 | 1 | `Hello` | `major: u16, minor: u16` |
 | 2 | `Info` | (empty) |
-| 3 | `Attach` | `role: u8, from_offset: u64, force_writer: bool, want_snapshot: bool` |
+| 3 | `Attach` | `role: u8, from_offset: u64, force_writer: bool, want_snapshot: bool, client_key: str` (trailing `client_key` optional on decode for older clients) |
 | 4 | `Detach` | (empty) |
 | 5 | `Input` | `seq: u64, data: bytes` |
 | 6 | `Resize` | `seq: u64, size: PtySize` |
@@ -67,7 +67,7 @@ Requests (client -> front):
 | 1 | `Hello` | `major: u16, minor: u16` |
 | 2 | `Spawn` | `name: Option<str>, command: Vec<str>, cwd: Option<str>, env: Vec<(str, str)>, size: PtySize, tags: Vec<(str, str)>` |
 | 3 | `Sessions` | (empty) |
-| 4 | `Attach` | `session: str, role: u8, from_offset: u64, force_writer: bool, want_snapshot: bool` |
+| 4 | `Attach` | `session: str, role: u8, from_offset: u64, force_writer: bool, want_snapshot: bool, client_key: str` |
 | 5 | `Detach` | `session: str` |
 | 6 | `Input` | `session: str, seq: u64, data: bytes` |
 | 7 | `Resize` | `session: str, seq: u64, size: PtySize` |
@@ -77,6 +77,7 @@ Requests (client -> front):
 | 11 | `History` | `session: str, vt: bool` |
 | 12 | `Kill` | `session: str, signal: i32` |
 | 13 | `Forget` | `session: str` |
+| 14 | `OpenUdp` | `bind_ip: Option<str>` |
 
 Replies and unsolicited messages (front -> client):
 
@@ -89,9 +90,29 @@ Replies and unsolicited messages (front -> client):
 | 5 | `Sessions` | no | `sessions: Vec<SessionSummary>` |
 | 6 | `Attached` | no | `session: str, role: u8, offset: u64, snapshot: Option<bytes>, replay: bytes, echo_enabled: bool, size: PtySize, last_input_ack: u64` |
 | 7 | `History` | no | `session: str, data: bytes` |
+| 8 | `UdpReady` | no | `port: u16, key: [u8; 32]` |
 | 100 | `Output` | yes | `session: str, offset: u64, input_ack: u64, echo_enabled: bool, data: bytes` |
 | 101 | `EchoAck` | yes | `session: str, input_ack: u64, echo_enabled: bool` |
 | 102 | `Resync` | yes | `session: str, offset: u64, snapshot: bytes, echo_enabled: bool, size: PtySize` |
 | 103 | `Event` | yes | `event: SessionEvent` |
 
 `SessionSummary` never contains `env`.
+
+## UDP transport (Phase 6)
+
+After `Hello`, a client may send `OpenUdp { bind_ip }`. The front binds an ephemeral UDP
+port, generates a 256-bit key kept in memory only, and replies with `UdpReady { port, key }`
+over stdio. Datagrams are authenticated and encrypted with RFC 8439 ChaCha20-Poly1305:
+
+```
+header (14 bytes, AAD) = version: u8 (1) | kind: u8 | nonce: u64 LE | channel: u32 LE
+body = ChaCha20-Poly1305(key, [dir, 0, 0, 0] || nonce_le, header, payload)
+```
+
+`kind` is `1` (`Ping`), `2` (`Pong`), `3` (`ClientFrame`), or `4` (`ServerFrame`).
+`dir` is `0x00` client-to-front and `0x01` front-to-client. Frame payloads carry an
+8-byte fragment header (`msg_id: u32 LE | frag_idx: u16 LE | frag_count: u16 LE`) and
+are reassembled per channel so heavy traffic on one session does not stall another.
+Any valid authenticated datagram updates the front's peer address, allowing seamless
+roaming without a new ssh connection.
+

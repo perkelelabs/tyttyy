@@ -684,11 +684,17 @@ fn handle_holder_request(
             from_offset,
             force_writer,
             want_snapshot,
+            client_key,
         } => {
             let (reply, event) = {
                 let mut inner = shared.inner.lock();
-                let (effective, _demoted, changed) =
-                    inner.sm.attach(client_id, role, from_offset, force_writer);
+                let (effective, _demoted, changed) = inner.sm.attach(
+                    client_id,
+                    role,
+                    from_offset,
+                    force_writer,
+                    Some(client_key).filter(|k| !k.is_empty()),
+                );
                 let end_offset = inner.ring.end_offset();
                 let (snapshot, replay) = if from_offset > 0 {
                     match inner.ring.slice_from(from_offset) {

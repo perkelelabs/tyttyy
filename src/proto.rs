@@ -433,6 +433,9 @@ impl<'a> Dec<'a> {
         String::from_utf8(self.bytes()?)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf-8"))
     }
+    fn remaining(&self) -> usize {
+        self.0.len()
+    }
     fn opt_str(&mut self) -> io::Result<Option<String>> {
         match self.u8()? {
             0 => Ok(None),
@@ -593,6 +596,7 @@ pub enum HolderRequest {
         from_offset: u64,
         force_writer: bool,
         want_snapshot: bool,
+        client_key: String,
     },
     Detach,
     Input {
@@ -636,11 +640,13 @@ impl HolderRequest {
                 from_offset,
                 force_writer,
                 want_snapshot,
+                client_key,
             } => {
                 e.u8(role.to_u8());
                 e.u64(*from_offset);
                 e.bool(*force_writer);
                 e.bool(*want_snapshot);
+                e.str(client_key);
                 3
             }
             Self::Detach => 4,
@@ -693,6 +699,11 @@ impl HolderRequest {
                 from_offset: d.u64()?,
                 force_writer: d.bool()?,
                 want_snapshot: d.bool()?,
+                client_key: if d.remaining() > 0 {
+                    d.str()?
+                } else {
+                    String::new()
+                },
             },
             4 => Self::Detach,
             5 => Self::Input {
@@ -909,6 +920,7 @@ pub enum ClientRequest {
         from_offset: u64,
         force_writer: bool,
         want_snapshot: bool,
+        client_key: String,
     },
     Detach {
         session: String,
@@ -945,6 +957,9 @@ pub enum ClientRequest {
     Forget {
         session: String,
     },
+    OpenUdp {
+        bind_ip: Option<String>,
+    },
 }
 
 impl ClientRequest {
@@ -979,12 +994,14 @@ impl ClientRequest {
                 from_offset,
                 force_writer,
                 want_snapshot,
+                client_key,
             } => {
                 e.str(session);
                 e.u8(role.to_u8());
                 e.u64(*from_offset);
                 e.bool(*force_writer);
                 e.bool(*want_snapshot);
+                e.str(client_key);
                 4
             }
             Self::Detach { session } => {
@@ -1031,6 +1048,10 @@ impl ClientRequest {
                 e.str(session);
                 13
             }
+            Self::OpenUdp { bind_ip } => {
+                e.opt_str(bind_ip);
+                14
+            }
         };
         (tag, e.finish())
     }
@@ -1058,6 +1079,11 @@ impl ClientRequest {
                 from_offset: d.u64()?,
                 force_writer: d.bool()?,
                 want_snapshot: d.bool()?,
+                client_key: if d.remaining() > 0 {
+                    d.str()?
+                } else {
+                    String::new()
+                },
             },
             5 => Self::Detach { session: d.str()? },
             6 => Self::Input {
@@ -1088,6 +1114,9 @@ impl ClientRequest {
                 signal: d.i32()?,
             },
             13 => Self::Forget { session: d.str()? },
+            14 => Self::OpenUdp {
+                bind_ip: d.opt_str()?,
+            },
             _ => return Ok(None),
         };
         Ok(Some(req))
@@ -1117,6 +1146,10 @@ pub enum ClientReply {
     History {
         session: String,
         data: Vec<u8>,
+    },
+    UdpReady {
+        port: u16,
+        key: [u8; 32],
     },
     Output {
         session: String,
@@ -1189,6 +1222,11 @@ impl ClientReply {
                 e.str(session);
                 e.bytes(data);
                 7
+            }
+            Self::UdpReady { port, key } => {
+                e.u16(*port);
+                e.0.extend_from_slice(key);
+                8
             }
             Self::Output {
                 session,
@@ -1269,6 +1307,13 @@ impl ClientReply {
                 session: d.str()?,
                 data: d.bytes()?,
             },
+            8 => {
+                let port = d.u16()?;
+                let key_slice = d.take(32)?;
+                let mut key = [0u8; 32];
+                key.copy_from_slice(key_slice);
+                Self::UdpReady { port, key }
+            }
             100 => Self::Output {
                 session: d.str()?,
                 offset: d.u64()?,
@@ -1344,6 +1389,7 @@ mod tests {
             from_offset: 123,
             force_writer: true,
             want_snapshot: true,
+            client_key: "client-abc".into(),
         };
         let (tag, body) = hreq.encode();
         write_frame(&mut buf, tag, 42, &body).unwrap();

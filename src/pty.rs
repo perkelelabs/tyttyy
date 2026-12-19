@@ -106,7 +106,33 @@ pub fn foreground_process(master: &OwnedFd) -> Option<String> {
         let trimmed = comm.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        let size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if written != size {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        let bytes: Vec<u8> = info
+            .pbi_comm
+            .iter()
+            .map(|&c| c.cast_unsigned())
+            .take_while(|&b| b != 0)
+            .collect();
+        let name = String::from_utf8_lossy(&bytes).into_owned();
+        (!name.is_empty()).then_some(name)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         None
@@ -119,7 +145,34 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     {
         std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+        let size = i32::try_from(std::mem::size_of::<libc::proc_vnodepathinfo>()).ok()?;
+        let written = unsafe {
+            libc::proc_pidinfo(
+                i32::try_from(pid).ok()?,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if written != size {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        let path: Vec<u8> = info
+            .pvi_cdir
+            .vip_path
+            .iter()
+            .flatten()
+            .map(|&c| c.cast_unsigned())
+            .take_while(|&b| b != 0)
+            .collect();
+        (!path.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(&path)))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         None

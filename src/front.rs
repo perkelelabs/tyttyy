@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,11 +17,16 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
+use crate::crypto;
 use crate::holder;
 use crate::paths;
 use crate::proto::{
     ClientReply, ClientRequest, EVENT_ALL, HolderReply, HolderRequest, PROTOCOL_MAJOR,
     PROTOCOL_MINOR, SessionEvent, SessionSummary, UNKNOWN_REQUEST, read_frame, write_frame,
+};
+use crate::udp::{
+    self, DIR_CLIENT_TO_SERVER, DIR_SERVER_TO_CLIENT, DatagramKind, Reassembler, ReplayWindow,
+    UdpSender,
 };
 
 /// Scan `<state_dir>/sessions/*.sock`, cleaning up dead sockets, and return all live
@@ -122,17 +128,53 @@ impl HolderLink {
     }
 }
 
+struct UdpState {
+    sender: UdpSender,
+    peer: Mutex<Option<SocketAddr>>,
+}
+
 struct FrontShared {
     state_dir: PathBuf,
     out_tx: Sender<(u64, ClientReply)>,
     holders: Mutex<HashMap<String, Arc<HolderLink>>>,
     subscribed_mask: AtomicU64,
     known_sessions: Mutex<HashSet<String>>,
+    udp: Mutex<Option<Arc<UdpState>>>,
     stop: AtomicBool,
 }
 
 impl FrontShared {
     fn send_client(&self, req_id: u64, reply: ClientReply) {
+        // Route unsolicited traffic and UDP-originated replies over UDP once a peer is active.
+        if let Some(udp_state) = self.udp.lock().clone()
+            && let Some(peer) = *udp_state.peer.lock()
+        {
+            let channel = match &reply {
+                ClientReply::Output { session, .. }
+                | ClientReply::EchoAck { session, .. }
+                | ClientReply::Resync { session, .. }
+                | ClientReply::Attached { session, .. }
+                | ClientReply::History { session, .. } => udp::channel_for_session(session),
+                ClientReply::Event(ev) => udp::channel_for_session(ev.session_id()),
+                _ => 0,
+            };
+            let (tag, body) = reply.encode();
+            let mut framed = Vec::with_capacity(9 + body.len());
+            framed.push(tag);
+            framed.extend_from_slice(&req_id.to_le_bytes());
+            framed.extend_from_slice(&body);
+            if udp_state
+                .sender
+                .send_frame(peer, DatagramKind::ServerFrame, channel, &framed)
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let _ = self.out_tx.send((req_id, reply));
+    }
+
+    fn send_stdio_only(&self, req_id: u64, reply: ClientReply) {
         let _ = self.out_tx.send((req_id, reply));
     }
 
@@ -273,29 +315,57 @@ impl FrontShared {
     }
 
     fn sync_holders_for_subscribe(self: &Arc<Self>, emit_created: bool) {
-        let Ok(sessions) = list_sessions(&self.state_dir) else {
-            return;
+        let dir = paths::sessions_dir(&self.state_dir);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => return,
         };
         let mut live_ids = HashSet::new();
-        for summary in sessions {
-            live_ids.insert(summary.id.clone());
-            let is_new = self.known_sessions.lock().insert(summary.id.clone());
-            let path = paths::socket_path(&self.state_dir, &summary.id);
-            let need_connect = {
-                let map = self.holders.lock();
-                map.get(&summary.id)
-                    .is_none_or(|l| l.dead.load(Ordering::Relaxed))
-            };
-            if need_connect {
-                let _ = self.connect_socket(&path);
-            } else if let Some(link) = self.holders.lock().get(&summary.id).cloned() {
-                let _ = link.send_no_wait(HolderRequest::Subscribe { enabled: true });
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("sock") {
+                continue;
             }
-            if is_new && emit_created {
-                let ev = SessionEvent::Created(summary);
-                if self.event_enabled(&ev) {
-                    self.send_client(0, ClientReply::Event(ev));
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            live_ids.insert(id.clone());
+
+            // Skip re-querying holders that are already connected and subscribed.
+            let already_live = {
+                let map = self.holders.lock();
+                map.get(&id)
+                    .is_some_and(|l| !l.dead.load(Ordering::Relaxed))
+            };
+            if already_live {
+                self.known_sessions.lock().insert(id);
+                continue;
+            }
+
+            let is_new = self.known_sessions.lock().insert(id.clone());
+            match self.connect_socket(&path) {
+                Ok(link) => {
+                    let _ = link.send_no_wait(HolderRequest::Subscribe { enabled: true });
+                    if is_new
+                        && emit_created
+                        && let Ok(summary) = holder::query_holder_info(&path)
+                    {
+                        let ev = SessionEvent::Created(summary);
+                        if self.event_enabled(&ev) {
+                            self.send_client(0, ClientReply::Event(ev));
+                        }
+                    }
                 }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    let _ = std::fs::remove_file(&path);
+                    live_ids.remove(&id);
+                }
+                Err(_) => {}
             }
         }
         self.known_sessions
@@ -329,18 +399,12 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
         holders: Mutex::new(HashMap::new()),
         subscribed_mask: AtomicU64::new(0),
         known_sessions: Mutex::new(HashSet::new()),
+        udp: Mutex::new(None),
         stop: AtomicBool::new(false),
     });
 
     let watcher_shared = shared.clone();
-    let watcher_handle = thread::spawn(move || {
-        while !watcher_shared.stop.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(100));
-            if watcher_shared.subscribed_mask.load(Ordering::Relaxed) != 0 {
-                watcher_shared.sync_holders_for_subscribe(true);
-            }
-        }
-    });
+    let watcher_handle = thread::spawn(move || watch_sessions_dir(watcher_shared));
 
     let mut r = BufReader::new(reader);
     while let Ok(Some(frame)) = read_frame(&mut r) {
@@ -435,12 +499,14 @@ fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequ
             from_offset,
             force_writer,
             want_snapshot,
+            client_key,
         } => match shared.get_or_connect(&session) {
             Ok(link) => match link.call(HolderRequest::Attach {
                 role,
                 from_offset,
                 force_writer,
                 want_snapshot,
+                client_key,
             }) {
                 Ok(HolderReply::Attached {
                     role,
@@ -607,6 +673,140 @@ fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequ
             },
             Err(msg) => shared.send_client(req_id, ClientReply::Failed(msg)),
         },
+        ClientRequest::OpenUdp { bind_ip } => {
+            match open_udp_transport(shared, bind_ip.as_deref()) {
+                Ok((port, key)) => {
+                    shared.send_stdio_only(req_id, ClientReply::UdpReady { port, key });
+                }
+                Err(err) => shared.send_stdio_only(req_id, ClientReply::Failed(err.to_string())),
+            }
+        }
+    }
+}
+
+fn open_udp_transport(
+    shared: &Arc<FrontShared>,
+    bind_ip: Option<&str>,
+) -> io::Result<(u16, [u8; 32])> {
+    let ip: IpAddr = match bind_ip {
+        Some(s) if !s.is_empty() => s
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid bind_ip"))?,
+        _ => "0.0.0.0".parse().unwrap(),
+    };
+    let socket = UdpSocket::bind(SocketAddr::new(ip, 0))?;
+    let port = socket.local_addr()?.port();
+    socket.set_read_timeout(Some(Duration::from_millis(150)))?;
+    let key = crypto::random_key()?;
+
+    let rx_socket = socket.try_clone()?;
+    let udp_state = Arc::new(UdpState {
+        sender: UdpSender::new(socket, key, DIR_SERVER_TO_CLIENT),
+        peer: Mutex::new(None),
+    });
+    *shared.udp.lock() = Some(udp_state.clone());
+
+    let rx_shared = shared.clone();
+    thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        let mut replay = ReplayWindow::new();
+        let mut reassembler = Reassembler::new();
+        while !rx_shared.stop.load(Ordering::Relaxed) {
+            let Ok((n, src)) = rx_socket.recv_from(&mut buf) else {
+                continue;
+            };
+            let Some(dgram) = udp::decode_datagram(&key, DIR_CLIENT_TO_SERVER, &buf[..n]) else {
+                continue;
+            };
+            if !replay.accept(dgram.nonce) {
+                continue;
+            }
+            // Roaming: any authenticated packet updates the peer address without a new ssh.
+            *udp_state.peer.lock() = Some(src);
+            match dgram.kind {
+                DatagramKind::Ping => {
+                    let _ = udp_state.sender.send_kind(
+                        src,
+                        DatagramKind::Pong,
+                        dgram.channel,
+                        &dgram.payload,
+                    );
+                }
+                DatagramKind::ClientFrame => {
+                    let Some(frame) = reassembler.push(dgram.channel, &dgram.payload) else {
+                        continue;
+                    };
+                    if frame.len() < 9 {
+                        continue;
+                    }
+                    let tag = frame[0];
+                    let req_id = u64::from_le_bytes(frame[1..9].try_into().unwrap());
+                    let body = &frame[9..];
+                    match ClientRequest::decode(tag, body) {
+                        Ok(Some(req)) => handle_client_request(&rx_shared, req_id, req),
+                        Ok(None) => {
+                            rx_shared
+                                .send_client(req_id, ClientReply::Failed(UNKNOWN_REQUEST.into()));
+                        }
+                        Err(err) => {
+                            rx_shared.send_client(req_id, ClientReply::Failed(err.to_string()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    Ok((port, key))
+}
+
+#[cfg(target_os = "linux")]
+fn watch_sessions_dir(shared: Arc<FrontShared>) {
+    let dir = paths::sessions_dir(&shared.state_dir);
+    let Ok(dir_c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
+        return;
+    };
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        // Fallback if inotify is unavailable.
+        while !shared.stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(200));
+            if shared.subscribed_mask.load(Ordering::Relaxed) != 0 {
+                shared.sync_holders_for_subscribe(true);
+            }
+        }
+        return;
+    }
+    let mask = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE;
+    let _wd = unsafe { libc::inotify_add_watch(fd, dir_c.as_ptr(), mask) };
+    let mut buf = [0u8; 4096];
+    while !shared.stop.load(Ordering::Relaxed) {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 150) };
+        if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            while unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+            if shared.subscribed_mask.load(Ordering::Relaxed) != 0 {
+                shared.sync_holders_for_subscribe(true);
+            }
+        }
+    }
+    unsafe {
+        libc::close(fd);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn watch_sessions_dir(shared: Arc<FrontShared>) {
+    while !shared.stop.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(200));
+        if shared.subscribed_mask.load(Ordering::Relaxed) != 0 {
+            shared.sync_holders_for_subscribe(true);
+        }
     }
 }
 

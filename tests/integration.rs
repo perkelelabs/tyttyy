@@ -1,6 +1,8 @@
 //! End-to-end integration tests for `pyttyd` (holder + front + CLI).
 
 use std::io::{BufReader, BufWriter};
+use std::net::UdpSocket;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +15,10 @@ use pyttyd::osc::{ProgramState, ProgramStatusReport};
 use pyttyd::proto::{
     ClientReply, ClientRequest, EVENT_ALL, HolderReply, HolderRequest, PROTOCOL_MAJOR,
     PROTOCOL_MINOR, PtySize, Role, SessionEvent, SessionLifecycle, read_frame, write_frame,
+};
+use pyttyd::udp::{
+    self, DIR_CLIENT_TO_SERVER, DIR_SERVER_TO_CLIENT, DatagramKind, Reassembler, ReplayWindow,
+    UdpSender,
 };
 use pyttyd::vt::HolderVt;
 
@@ -277,6 +283,7 @@ fn front_restart_preserves_session_and_snapshot() {
             from_offset: 0,
             force_writer: false,
             want_snapshot: true,
+            client_key: String::new(),
         })
         .unwrap();
 
@@ -331,6 +338,7 @@ fn multi_attach_viewer_rejection_and_writer_takeover() {
             from_offset: 0,
             force_writer: false,
             want_snapshot: true,
+            client_key: String::new(),
         })
         .unwrap()
     {
@@ -346,6 +354,7 @@ fn multi_attach_viewer_rejection_and_writer_takeover() {
             from_offset: 0,
             force_writer: false,
             want_snapshot: true,
+            client_key: String::new(),
         })
         .unwrap()
     {
@@ -376,6 +385,7 @@ fn multi_attach_viewer_rejection_and_writer_takeover() {
             from_offset: 0,
             force_writer: true,
             want_snapshot: false,
+            client_key: String::new(),
         })
         .unwrap()
     {
@@ -440,6 +450,7 @@ fn input_dedup_and_delta_reconnect() {
             from_offset: 0,
             force_writer: false,
             want_snapshot: true,
+            client_key: String::new(),
         })
         .unwrap()
     {
@@ -497,6 +508,7 @@ fn input_dedup_and_delta_reconnect() {
             from_offset: start_off,
             force_writer: false,
             want_snapshot: false,
+            client_key: String::new(),
         })
         .unwrap()
     {
@@ -644,6 +656,7 @@ fn slow_client_triggers_resync_without_stalling_pty() {
         from_offset: 0,
         force_writer: false,
         want_snapshot: false,
+        client_key: String::new(),
     }
     .encode();
     write_frame(&mut w, tag, 5, &body).unwrap();
@@ -663,6 +676,7 @@ fn slow_client_triggers_resync_without_stalling_pty() {
             from_offset: 0,
             force_writer: false,
             want_snapshot: false,
+            client_key: String::new(),
         })
         .unwrap();
     let _ = srv
@@ -732,6 +746,7 @@ fn throughput_and_echo_latency_smoke() {
             from_offset: 0,
             force_writer: false,
             want_snapshot: false,
+            client_key: String::new(),
         })
         .unwrap();
 
@@ -765,5 +780,492 @@ fn throughput_and_echo_latency_smoke() {
         "pyttyd echo RTT median={:?} samples={}",
         median,
         samples.len()
+    );
+}
+
+#[test]
+fn reconnect_persistent_client_key_dedup() {
+    let dir = TestDir::new("ckey");
+    let srv1 = ServeProc::start(&dir.path, &[]);
+
+    let id = match srv1
+        .client
+        .call(ClientRequest::Spawn {
+            name: Some("ckey".into()),
+            command: vec!["/bin/sh".into(), "-c".into(), "cat".into()],
+            cwd: None,
+            env: vec![],
+            size: PtySize::default(),
+            tags: vec![],
+        })
+        .unwrap()
+    {
+        ClientReply::Spawned(s) => s.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    assert!(matches!(
+        srv1.client
+            .call(ClientRequest::Attach {
+                session: id.clone(),
+                role: Role::Writer,
+                from_offset: 0,
+                force_writer: false,
+                want_snapshot: false,
+                client_key: "laptop-persist-key".into(),
+            })
+            .unwrap(),
+        ClientReply::Attached {
+            role: Role::Writer,
+            ..
+        }
+    ));
+
+    assert!(matches!(
+        srv1.client
+            .call(ClientRequest::Input {
+                session: id.clone(),
+                seq: 7,
+                data: b"FIRST_UNIQUE\r".to_vec(),
+            })
+            .unwrap(),
+        ClientReply::Ok
+    ));
+    wait_for_history(&srv1.client, &id, "FIRST_UNIQUE", Duration::from_secs(5));
+    srv1.kill();
+
+    // Reconnect via a brand-new front process using the same persistent client_key.
+    let srv2 = ServeProc::start(&dir.path, &[]);
+    let last_ack = match srv2
+        .client
+        .call(ClientRequest::Attach {
+            session: id.clone(),
+            role: Role::Writer,
+            from_offset: 0,
+            force_writer: true,
+            want_snapshot: true,
+            client_key: "laptop-persist-key".into(),
+        })
+        .unwrap()
+    {
+        ClientReply::Attached { last_input_ack, .. } => last_input_ack,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(last_ack, 7);
+
+    // Re-send seq=7 with a poison token: holder MUST drop it as duplicate.
+    assert!(matches!(
+        srv2.client
+            .call(ClientRequest::Input {
+                session: id.clone(),
+                seq: 7,
+                data: b"SHOULD_BE_DROPPED\r".to_vec(),
+            })
+            .unwrap(),
+        ClientReply::Ok
+    ));
+    // Send seq=8: MUST be accepted.
+    assert!(matches!(
+        srv2.client
+            .call(ClientRequest::Input {
+                session: id.clone(),
+                seq: 8,
+                data: b"SECOND_ACCEPTED\r".to_vec(),
+            })
+            .unwrap(),
+        ClientReply::Ok
+    ));
+
+    let hist = wait_for_history(&srv2.client, &id, "SECOND_ACCEPTED", Duration::from_secs(5));
+    assert!(
+        !hist.contains("SHOULD_BE_DROPPED"),
+        "duplicate seq after reconnect leaked into PTY: {hist:?}"
+    );
+}
+
+#[test]
+fn live_binary_upgrade_keeps_old_holder_alive() {
+    let dir = TestDir::new("upgr");
+    let v1_bin = dir.path.join("pyttyd-v1");
+    let v2_bin = dir.path.join("pyttyd-v2");
+    std::fs::copy(bin_path(), &v1_bin).unwrap();
+    std::fs::copy(bin_path(), &v2_bin).unwrap();
+
+    let out1 = Command::new(&v1_bin)
+        .env("PYTTYD_STATE_DIR", &dir.path)
+        .args([
+            "spawn",
+            "--name",
+            "old",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf 'OLD_OK\\n'; sleep 30",
+        ])
+        .output()
+        .unwrap();
+    assert!(out1.status.success());
+    let id1 = String::from_utf8_lossy(&out1.stdout).trim().to_owned();
+
+    let out2 = Command::new(&v2_bin)
+        .env("PYTTYD_STATE_DIR", &dir.path)
+        .args([
+            "spawn",
+            "--name",
+            "new",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf 'NEW_OK\\n'; sleep 30",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    let id2 = String::from_utf8_lossy(&out2.stdout).trim().to_owned();
+
+    // v2 lists both old and new holders cleanly.
+    let list = Command::new(&v2_bin)
+        .env("PYTTYD_STATE_DIR", &dir.path)
+        .args(["list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    let json = String::from_utf8_lossy(&list.stdout);
+    assert!(json.contains(&id1), "missing old session in {json}");
+    assert!(json.contains(&id2), "missing new session in {json}");
+    assert!(json.contains("\"running\""));
+}
+
+#[test]
+fn interactive_attach_over_real_pty() {
+    use std::io::{Read, Write};
+    use std::os::fd::FromRawFd;
+
+    let dir = TestDir::new("attp");
+    let id_out = Command::new(bin_path())
+        .env("PYTTYD_STATE_DIR", &dir.path)
+        .args(["spawn", "--name", "tty", "--", "/bin/sh", "-c", "cat"])
+        .output()
+        .unwrap();
+    assert!(id_out.status.success());
+    let id = String::from_utf8_lossy(&id_out.stdout).trim().to_owned();
+
+    // Open a real PTY pair for `pyttyd attach`.
+    let master = rustix::pty::openpt(
+        rustix::pty::OpenptFlags::RDWR
+            | rustix::pty::OpenptFlags::NOCTTY
+            | rustix::pty::OpenptFlags::CLOEXEC,
+    )
+    .unwrap();
+    rustix::pty::grantpt(&master).unwrap();
+    rustix::pty::unlockpt(&master).unwrap();
+    let slave_path = rustix::pty::ptsname(&master, Vec::new()).unwrap();
+    let slave_in = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(slave_path.to_str().unwrap())
+        .unwrap();
+    let slave_out = slave_in.try_clone().unwrap();
+    let slave_err = slave_in.try_clone().unwrap();
+
+    // Resize the outer PTY.
+    let ws = rustix::termios::Winsize {
+        ws_row: 33,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    rustix::termios::tcsetwinsize(&master, ws).unwrap();
+
+    let mut child = Command::new(bin_path())
+        .env("PYTTYD_STATE_DIR", &dir.path)
+        .args(["attach", "tty"])
+        .stdin(Stdio::from(slave_in))
+        .stdout(Stdio::from(slave_out))
+        .stderr(Stdio::from(slave_err))
+        .spawn()
+        .unwrap();
+
+    let master_fd = master.as_raw_fd();
+    let mut master_file = unsafe { std::fs::File::from_raw_fd(master_fd) };
+    std::mem::forget(master);
+    pyttyd::pty::set_nonblocking(&master_file).unwrap();
+
+    thread::sleep(Duration::from_millis(150));
+    master_file.write_all(b"REAL_PTY_OK\r").unwrap();
+    master_file.flush().unwrap();
+
+    let mut collected = String::new();
+    let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !collected.contains("REAL_PTY_OK") {
+        match master_file.read(&mut buf) {
+            Ok(n) if n > 0 => collected.push_str(&String::from_utf8_lossy(&buf[..n])),
+            _ => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    assert!(
+        collected.contains("REAL_PTY_OK"),
+        "outer PTY never received echoed output: {collected:?}"
+    );
+
+    // Send Ctrl-\ (0x1c) to detach cleanly.
+    master_file.write_all(&[0x1c]).unwrap();
+    master_file.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            assert!(st.success(), "pyttyd attach exited non-zero: {st}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pyttyd attach did not detach on Ctrl-\\"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Session must still be running after detach!
+    let info = holder::query_holder_info(&pyttyd::paths::socket_path(&dir.path, &id)).unwrap();
+    assert!(matches!(info.state, SessionLifecycle::Running));
+    assert!(!info.has_writer);
+}
+
+#[test]
+fn udp_transport_multiplexing_and_roaming() {
+    let dir = TestDir::new("udpt");
+    let srv = ServeProc::start(&dir.path, &[]);
+
+    let id_a = match srv
+        .client
+        .call(ClientRequest::Spawn {
+            name: Some("udp-a".into()),
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "head -c 65536 /dev/zero | tr '\\0' 'X'; sleep 30".into(),
+            ],
+            cwd: None,
+            env: vec![],
+            size: PtySize::default(),
+            tags: vec![],
+        })
+        .unwrap()
+    {
+        ClientReply::Spawned(s) => s.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let id_b = match srv
+        .client
+        .call(ClientRequest::Spawn {
+            name: Some("udp-b".into()),
+            command: vec!["/bin/sh".into(), "-c".into(), "cat".into()],
+            cwd: None,
+            env: vec![],
+            size: PtySize::default(),
+            tags: vec![],
+        })
+        .unwrap()
+    {
+        ClientReply::Spawned(s) => s.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let (port, key) = match srv
+        .client
+        .call(ClientRequest::OpenUdp {
+            bind_ip: Some("127.0.0.1".into()),
+        })
+        .unwrap()
+    {
+        ClientReply::UdpReady { port, key } => (port, key),
+        other => panic!("unexpected: {other:?}"),
+    };
+    let server_addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    // First client socket: Ping -> Pong.
+    let sock1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock1
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let sender1 = UdpSender::new(sock1.try_clone().unwrap(), key, DIR_CLIENT_TO_SERVER);
+    sender1
+        .send_kind(server_addr, DatagramKind::Ping, 0, b"p1")
+        .unwrap();
+    let mut buf = [0u8; 2048];
+    let (n, _) = sock1.recv_from(&mut buf).unwrap();
+    let pong = udp::decode_datagram(&key, DIR_SERVER_TO_CLIENT, &buf[..n]).unwrap();
+    assert_eq!(pong.kind, DatagramKind::Pong);
+    assert_eq!(pong.payload, b"p1");
+
+    // Roam to a brand-new UDP socket (new ephemeral source port) keeping the same key
+    // and continuing the monotonic nonce sequence (required by anti-replay).
+    let sock2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock2
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let sender2 = UdpSender::with_nonce_start(
+        sock2.try_clone().unwrap(),
+        key,
+        DIR_CLIENT_TO_SERVER,
+        sender1.next_nonce(),
+    );
+    let send_req = |sender: &UdpSender, req_id: u64, req: ClientRequest| {
+        let (tag, body) = req.encode();
+        let mut framed = Vec::with_capacity(9 + body.len());
+        framed.push(tag);
+        framed.extend_from_slice(&req_id.to_le_bytes());
+        framed.extend_from_slice(&body);
+        sender
+            .send_frame(server_addr, DatagramKind::ClientFrame, 1, &framed)
+            .unwrap();
+    };
+
+    send_req(
+        &sender2,
+        10,
+        ClientRequest::Attach {
+            session: id_b.clone(),
+            role: Role::Writer,
+            from_offset: 0,
+            force_writer: false,
+            want_snapshot: false,
+            client_key: "udp-b".into(),
+        },
+    );
+    send_req(
+        &sender2,
+        11,
+        ClientRequest::Attach {
+            session: id_a,
+            role: Role::Viewer,
+            from_offset: 0,
+            force_writer: false,
+            want_snapshot: true,
+            client_key: "udp-a".into(),
+        },
+    );
+    send_req(
+        &sender2,
+        12,
+        ClientRequest::Input {
+            session: id_b,
+            seq: 1,
+            data: b"ROAM_UDP_OK\r".to_vec(),
+        },
+    );
+
+    let mut replay = ReplayWindow::new();
+    let mut reassembler = Reassembler::new();
+    let mut saw_roam_output = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && !saw_roam_output {
+        let Ok((n, _)) = sock2.recv_from(&mut buf) else {
+            continue;
+        };
+        let Some(dgram) = udp::decode_datagram(&key, DIR_SERVER_TO_CLIENT, &buf[..n]) else {
+            continue;
+        };
+        if !replay.accept(dgram.nonce) || dgram.kind != DatagramKind::ServerFrame {
+            continue;
+        }
+        let Some(frame) = reassembler.push(dgram.channel, &dgram.payload) else {
+            continue;
+        };
+        if frame.len() < 9 {
+            continue;
+        }
+        let tag = frame[0];
+        let body = &frame[9..];
+        if let Ok(Some(ClientReply::Output { data, .. })) = ClientReply::decode(tag, body)
+            && String::from_utf8_lossy(&data).contains("ROAM_UDP_OK")
+        {
+            saw_roam_output = true;
+        }
+    }
+    assert!(
+        saw_roam_output,
+        "did not receive ROAM_UDP_OK over roamed UDP socket"
+    );
+}
+
+#[test]
+fn bulk_throughput_benchmark() {
+    let dir = TestDir::new("bulk");
+    let srv = ServeProc::start(&dir.path, &[]);
+    let bytes_total: usize = 16 * 1024 * 1024;
+
+    let id = match srv
+        .client
+        .call(ClientRequest::Spawn {
+            name: Some("bulk".into()),
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("read x; head -c {bytes_total} /dev/zero | tr '\\0' 'M'; printf 'DONE'"),
+            ],
+            cwd: None,
+            env: vec![],
+            size: PtySize::default(),
+            tags: vec![],
+        })
+        .unwrap()
+    {
+        ClientReply::Spawned(s) => s.id,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let _ = srv
+        .client
+        .call(ClientRequest::Attach {
+            session: id.clone(),
+            role: Role::Writer,
+            from_offset: 0,
+            force_writer: false,
+            want_snapshot: false,
+            client_key: String::new(),
+        })
+        .unwrap();
+
+    let t0 = Instant::now();
+    let _ = srv
+        .client
+        .send(ClientRequest::Input {
+            session: id,
+            seq: 1,
+            data: b"go\r".to_vec(),
+        })
+        .unwrap();
+
+    let mut received = 0usize;
+    let mut resyncs = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && received < bytes_total {
+        match srv.client.recv() {
+            Ok(Some((0, ClientReply::Output { offset, data, .. }))) => {
+                received = received.max(offset as usize).max(received + data.len());
+                if data.ends_with(b"DONE") {
+                    break;
+                }
+            }
+            Ok(Some((0, ClientReply::Resync { offset, .. }))) => {
+                resyncs += 1;
+                received = received.max(offset as usize);
+            }
+            Ok(Some((0, ClientReply::Event(SessionEvent::Exited { .. })))) => break,
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    let elapsed = t0.elapsed();
+    assert!(
+        received >= bytes_total,
+        "only received {received} / {bytes_total} (resyncs={resyncs})"
+    );
+    let mib_per_s = (received as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
+    eprintln!(
+        "pyttyd bulk throughput: {:.1} MiB/s ({} bytes in {:?}, resyncs={})",
+        mib_per_s, received, elapsed, resyncs
     );
 }

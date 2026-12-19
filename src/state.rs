@@ -25,6 +25,8 @@ pub struct ClientState {
     pub ack_offset: u64,
     /// Last input sequence accepted from this client (when writer).
     pub last_input_seq: u64,
+    /// Persistent client key for cross-reconnect `seq` deduplication.
+    pub client_key: Option<String>,
     /// Set when the client fell behind the ring or its outbound queue overflowed.
     pub needs_resync: bool,
 }
@@ -41,6 +43,7 @@ pub struct SessionStateMachine {
     writer: Option<u64>,
     viewers: BTreeSet<u64>,
     clients: BTreeMap<u64, ClientState>,
+    last_seq_by_key: BTreeMap<String, u64>,
     last_input_ack: u64,
     echo_ack_sent: u64,
     pending_echo: VecDeque<(u64, Instant)>,
@@ -62,6 +65,7 @@ impl SessionStateMachine {
             writer: None,
             viewers: BTreeSet::new(),
             clients: BTreeMap::new(),
+            last_seq_by_key: BTreeMap::new(),
             last_input_ack: 0,
             echo_ack_sent: 0,
             pending_echo: VecDeque::new(),
@@ -129,6 +133,7 @@ impl SessionStateMachine {
         requested: Role,
         from_offset: u64,
         force_writer: bool,
+        client_key: Option<String>,
     ) -> (Role, Option<u64>, bool) {
         let mut demoted = None;
         let mut changed = false;
@@ -169,11 +174,17 @@ impl SessionStateMachine {
             }
         };
 
-        let prev_seq = self.clients.get(&client_id).map_or(0, |s| s.last_input_seq);
+        let client_key = client_key.filter(|k| !k.is_empty());
+        let prev_seq = client_key
+            .as_ref()
+            .and_then(|k| self.last_seq_by_key.get(k).copied())
+            .or_else(|| self.clients.get(&client_id).map(|s| s.last_input_seq))
+            .unwrap_or(0);
         let entry = ClientState {
             role: effective,
             ack_offset: from_offset,
             last_input_seq: prev_seq,
+            client_key,
             needs_resync: false,
         };
         if self.clients.insert(client_id, entry).is_none() {
@@ -218,6 +229,9 @@ impl SessionStateMachine {
             return InputDecision::Duplicate;
         }
         state.last_input_seq = seq;
+        if let Some(key) = state.client_key.clone() {
+            self.last_seq_by_key.insert(key, seq);
+        }
         if seq > self.last_input_ack {
             self.last_input_ack = seq;
         }
@@ -347,17 +361,17 @@ mod tests {
     #[test]
     fn multi_attach_and_writer_takeover() {
         let mut sm = SessionStateMachine::new();
-        let (r1, d1, c1) = sm.attach(1, Role::Writer, 0, false);
+        let (r1, d1, c1) = sm.attach(1, Role::Writer, 0, false, None);
         assert_eq!((r1, d1, c1), (Role::Writer, None, true));
 
         // Second writer without force becomes viewer.
-        let (r2, d2, c2) = sm.attach(2, Role::Writer, 0, false);
+        let (r2, d2, c2) = sm.attach(2, Role::Writer, 0, false, None);
         assert_eq!((r2, d2, c2), (Role::Viewer, None, true));
         assert_eq!(sm.writer(), Some(1));
         assert_eq!(sm.viewers(), vec![2]);
 
         // Third client asks for writer with force_writer: demotes 1 to viewer.
-        let (r3, d3, c3) = sm.attach(3, Role::Writer, 0, true);
+        let (r3, d3, c3) = sm.attach(3, Role::Writer, 0, true, None);
         assert_eq!((r3, d3, c3), (Role::Writer, Some(1), true));
         assert_eq!(sm.writer(), Some(3));
         assert_eq!(sm.viewers(), vec![1, 2]);
@@ -372,8 +386,8 @@ mod tests {
     #[test]
     fn input_seq_deduplication_and_role_check() {
         let mut sm = SessionStateMachine::new();
-        sm.attach(1, Role::Writer, 0, false);
-        sm.attach(2, Role::Viewer, 0, false);
+        sm.attach(1, Role::Writer, 0, false, None);
+        sm.attach(2, Role::Viewer, 0, false, None);
 
         assert_eq!(sm.accept_input(2, 1), InputDecision::NotWriter);
         assert_eq!(sm.accept_input(1, 0), InputDecision::Accept);
@@ -382,6 +396,22 @@ mod tests {
         assert_eq!(sm.accept_input(1, 5), InputDecision::Accept);
         assert_eq!(sm.accept_input(1, 3), InputDecision::Duplicate);
         assert_eq!(sm.last_input_ack(), 5);
+    }
+
+    #[test]
+    fn reconnect_with_persistent_client_key_deduplicates_seq() {
+        let mut sm = SessionStateMachine::new();
+        sm.attach(10, Role::Writer, 0, false, Some("laptop-1".into()));
+        assert_eq!(sm.accept_input(10, 1), InputDecision::Accept);
+        assert_eq!(sm.accept_input(10, 2), InputDecision::Accept);
+        sm.detach(10);
+
+        // Reconnect with a new numeric client_id but the same persistent client_key.
+        sm.attach(20, Role::Writer, 0, false, Some("laptop-1".into()));
+        assert_eq!(sm.accept_input(20, 2), InputDecision::Duplicate);
+        assert_eq!(sm.accept_input(20, 1), InputDecision::Duplicate);
+        assert_eq!(sm.accept_input(20, 3), InputDecision::Accept);
+        assert_eq!(sm.last_input_ack(), 3);
     }
 
     #[test]
@@ -405,7 +435,7 @@ mod tests {
     #[test]
     fn resync_and_ack_tracking() {
         let mut sm = SessionStateMachine::new();
-        sm.attach(1, Role::Writer, 100, false);
+        sm.attach(1, Role::Writer, 100, false, None);
         assert!(!sm.needs_resync(1, 100));
         assert!(sm.needs_resync(1, 101));
 
@@ -440,7 +470,7 @@ mod tests {
         assert!(!sm.should_exit(t0, Duration::from_secs(60)));
         assert!(sm.should_exit(t0 + Duration::from_secs(60), Duration::from_secs(60)));
 
-        sm.attach(1, Role::Viewer, 0, false);
+        sm.attach(1, Role::Viewer, 0, false, None);
         assert!(sm.forget());
         // Still waits while a client is attached.
         assert!(!sm.should_exit(t0, Duration::from_secs(60)));
