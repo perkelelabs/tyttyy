@@ -1,0 +1,47 @@
+diff --git a/build.zig b/build.zig
+index d09cc177d..292a6efdf 100644
+--- a/build.zig
++++ b/build.zig
+@@ -430,6 +430,27 @@ pub fn build(b: *std.Build) !void {
+     } else {
+         try translations_step.addError("cannot update translations when i18n is disabled", .{});
+     }
++
++    // pytty: cross-compiling to windows-msvc needs the MSVC CRT and Windows SDK,
++    // which Zig does not ship. GHOSTTY_MSVC_LIBC names a `zig libc` file for
++    // them; apply it to every msvc compile step but leave host tools alone.
++    if (b.graph.environ_map.get("GHOSTTY_MSVC_LIBC")) |path| {
++        var visited: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
++        try setMsvcLibc(b, b.getInstallStep(), .{ .cwd_relative = path }, &visited);
++    }
++}
++
++fn setMsvcLibc(
++    b: *std.Build,
++    step: *std.Build.Step,
++    libc: std.Build.LazyPath,
++    visited: *std.AutoHashMapUnmanaged(*std.Build.Step, void),
++) !void {
++    if ((try visited.getOrPut(b.allocator, step)).found_existing) return;
++    if (step.cast(std.Build.Step.Compile)) |compile| {
++        if (compile.rootModuleTarget().abi == .msvc) compile.setLibCFile(libc);
++    }
++    for (step.dependencies.items) |dep| try setMsvcLibc(b, dep, libc, visited);
+ }
+ 
+ fn addGhosttyH(
+diff --git a/pkg/translate-c/build.zig b/pkg/translate-c/build.zig
+index 71919377d..c5f241c8c 100644
+--- a/pkg/translate-c/build.zig
++++ b/pkg/translate-c/build.zig
+@@ -178,6 +178,10 @@ pub fn initTranslator(b: *std.Build, options: Options) !Translator {
+                 switch (try apple_sdk.pathsForTarget(this_dep.builder, options.target.result)) {
+                     inline else => |paths| break :libc_file paths.libc,
+                 }
++            } else if (options.target.result.abi == .msvc) msvc: {
++                // pytty: see setMsvcLibc in the root build.zig.
++                const path = b.graph.environ_map.get("GHOSTTY_MSVC_LIBC") orelse break :msvc null;
++                break :msvc .{ .cwd_relative = path };
+             } else null,
+             .direct => |libc_file| libc_file,
+         },

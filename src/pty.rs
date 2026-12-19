@@ -1,0 +1,497 @@
+//! Unix PTY creation, child spawning (`posix_spawn`), signal delivery, and termios helpers.
+
+use std::ffi::{CStr, CString, OsStr};
+use std::fs::File;
+use std::io;
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+use rustix::fs::{Mode, OFlags};
+use rustix::io::FdFlags;
+use rustix::process::{Pid, Signal, WaitOptions};
+use rustix::pty::OpenptFlags;
+use rustix::termios::{self, InputModes, LocalModes, OptionalActions, Winsize};
+
+use crate::proto::{ExitStatus, PtySize};
+
+pub struct SpawnedPty {
+    pub master: OwnedFd,
+    pub pid: Pid,
+    pub command: Vec<String>,
+}
+
+/// Convert `PtySize` to kernel `Winsize`.
+pub fn to_winsize(size: PtySize) -> Winsize {
+    Winsize {
+        ws_row: size.rows.max(1),
+        ws_col: size.cols.max(1),
+        ws_xpixel: size.pixel_width,
+        ws_ypixel: size.pixel_height,
+    }
+}
+
+/// Open a non-blocking PTY master, configure `IUTF8` and window size, and spawn the
+/// command in its own session with the slave as controlling terminal.
+pub fn spawn_pty(
+    command: &[String],
+    cwd: Option<&str>,
+    env: &[(String, String)],
+    size: PtySize,
+) -> io::Result<SpawnedPty> {
+    let resolved_cmd = resolve_command(command, env);
+    let master = open_master()?;
+    rustix::io::fcntl_setfd(&master, FdFlags::CLOEXEC)?;
+    set_nonblocking(&master)?;
+    rustix::pty::grantpt(&master)?;
+    rustix::pty::unlockpt(&master)?;
+    let slave_path = rustix::pty::ptsname(&master, Vec::new())?;
+
+    let slave = rustix::fs::open(
+        slave_path.as_c_str(),
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut attrs = termios::tcgetattr(&slave)?;
+    attrs.input_modes |= InputModes::IUTF8;
+    termios::tcsetattr(&slave, OptionalActions::Now, &attrs)?;
+    termios::tcsetwinsize(&master, to_winsize(size))?;
+
+    let pid = spawn_child(&resolved_cmd, cwd, env, &slave_path)?;
+    drop(slave);
+
+    let reported_cmd = if command.is_empty() {
+        vec![resolved_cmd.program.clone()]
+    } else {
+        command.to_vec()
+    };
+
+    Ok(SpawnedPty {
+        master,
+        pid,
+        command: reported_cmd,
+    })
+}
+
+pub fn set_nonblocking(fd: impl AsFd) -> io::Result<()> {
+    let flags = rustix::fs::fcntl_getfl(&fd)?;
+    rustix::fs::fcntl_setfl(&fd, flags | OFlags::NONBLOCK)?;
+    Ok(())
+}
+
+pub fn resize_pty(master: &OwnedFd, size: PtySize) -> io::Result<()> {
+    termios::tcsetwinsize(master, to_winsize(size))?;
+    Ok(())
+}
+
+/// Whether the PTY slave currently has terminal `ECHO` enabled (false for password prompts).
+pub fn echo_enabled(master: &OwnedFd) -> bool {
+    termios::tcgetattr(master)
+        .map(|attrs| attrs.local_modes.contains(LocalModes::ECHO))
+        .unwrap_or(true)
+}
+
+/// Return the name of the foreground process group leader on the PTY, if available.
+pub fn foreground_process(master: &OwnedFd) -> Option<String> {
+    let pgrp = termios::tcgetpgrp(master).ok()?;
+    let pid = pgrp.as_raw_pid();
+    if pid <= 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        let trimmed = comm.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Return the current working directory of `pid`, if readable.
+pub fn process_cwd(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Non-blocking wait on `pid`.
+pub fn try_wait(pid: Pid) -> io::Result<Option<ExitStatus>> {
+    match rustix::process::waitpid(Some(pid), WaitOptions::NOHANG) {
+        Ok(Some((_, status))) => {
+            if let Some(code) = status.exit_status() {
+                Ok(Some(ExitStatus::code(code)))
+            } else if let Some(sig) = status.terminating_signal() {
+                Ok(Some(ExitStatus::signal(sig)))
+            } else {
+                Ok(Some(ExitStatus::code(-1)))
+            }
+        }
+        Ok(None) => Ok(None),
+        Err(err) if err == rustix::io::Errno::CHILD => Ok(Some(ExitStatus::code(-1))),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Send a signal to the child's process group (falling back to the child PID).
+pub fn kill_process_group(pid: Pid, signal: i32) -> io::Result<()> {
+    let sig = Signal::from_named_raw(signal).unwrap_or(Signal::TERM);
+    match rustix::process::kill_process_group(pid, sig) {
+        Ok(()) => Ok(()),
+        Err(_) => rustix::process::kill_process(pid, sig).map_err(Into::into),
+    }
+}
+
+/// Spawn a detached background process (`pyttyd __holder`) with a ready pipe.
+/// Returns `Ok(())` once the child writes `"ok\n"` to the ready pipe.
+pub fn spawn_detached_holder(exe: &Path, args: &[String], stderr_log: &Path) -> io::Result<()> {
+    let (read_fd, write_fd) = rustix::pipe::pipe()?;
+    rustix::io::fcntl_setfd(&read_fd, FdFlags::CLOEXEC)?;
+    // `write_fd` stays inheritable across exec so the holder can report readiness.
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(stderr_log)?;
+    let log_fd = log_file.as_raw_fd();
+
+    let mut all_args = Vec::with_capacity(args.len() + 3);
+    if let Some((first, rest)) = args.split_first() {
+        all_args.push(first.clone());
+        all_args.push("--ready-fd".to_owned());
+        all_args.push(write_fd.as_raw_fd().to_string());
+        all_args.extend(rest.iter().cloned());
+    } else {
+        all_args.push("--ready-fd".to_owned());
+        all_args.push(write_fd.as_raw_fd().to_string());
+    }
+
+    let exe_c = cstr(exe.as_os_str())?;
+    let mut argv_c = Vec::with_capacity(all_args.len() + 1);
+    argv_c.push(exe_c.clone());
+    for a in &all_args {
+        argv_c.push(cstr(OsStr::new(a))?);
+    }
+    let mut argv_ptrs: Vec<*mut libc::c_char> =
+        argv_c.iter().map(|s| s.as_ptr().cast_mut()).collect();
+    argv_ptrs.push(ptr::null_mut());
+
+    let env_c = current_env_cstrings();
+    let mut env_ptrs: Vec<*mut libc::c_char> =
+        env_c.iter().map(|s| s.as_ptr().cast_mut()).collect();
+    env_ptrs.push(ptr::null_mut());
+
+    let mut attrs: MaybeUninit<libc::posix_spawnattr_t> = MaybeUninit::uninit();
+    let mut actions: MaybeUninit<libc::posix_spawn_file_actions_t> = MaybeUninit::uninit();
+    unsafe {
+        let rc = libc::posix_spawnattr_init(attrs.as_mut_ptr());
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        let mut attrs = attrs.assume_init();
+        let rc = libc::posix_spawn_file_actions_init(actions.as_mut_ptr());
+        if rc != 0 {
+            libc::posix_spawnattr_destroy(&mut attrs);
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        let mut actions = actions.assume_init();
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut flags: libc::c_short = 0;
+        #[cfg(target_os = "linux")]
+        {
+            flags |= libc::POSIX_SPAWN_SETSID as libc::c_short;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            flags |= libc::POSIX_SPAWN_SETSID as libc::c_short;
+        }
+        libc::posix_spawnattr_setflags(&mut attrs, flags);
+
+        let devnull = CString::new("/dev/null").unwrap();
+        libc::posix_spawn_file_actions_addopen(
+            &mut actions,
+            0,
+            devnull.as_ptr(),
+            libc::O_RDONLY,
+            0,
+        );
+        libc::posix_spawn_file_actions_adddup2(&mut actions, log_fd, 1);
+        libc::posix_spawn_file_actions_adddup2(&mut actions, log_fd, 2);
+        libc::posix_spawn_file_actions_addclose(&mut actions, read_fd.as_raw_fd());
+
+        let mut pid: libc::pid_t = 0;
+        let rc = libc::posix_spawn(
+            &mut pid,
+            exe_c.as_ptr(),
+            &actions,
+            &attrs,
+            argv_ptrs.as_ptr(),
+            env_ptrs.as_ptr(),
+        );
+        libc::posix_spawn_file_actions_destroy(&mut actions);
+        libc::posix_spawnattr_destroy(&mut attrs);
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+    }
+
+    drop(write_fd);
+    drop(log_file);
+
+    // Wait for the holder to bind its socket and report readiness.
+    let mut reader = io::BufReader::new(File::from(read_fd));
+    let mut msg = String::new();
+    io::BufRead::read_line(&mut reader, &mut msg)?;
+    let trimmed = msg.trim();
+    if trimmed == "ok" {
+        Ok(())
+    } else if trimmed.is_empty() {
+        Err(io::Error::other(format!(
+            "holder exited before reporting ready (see {})",
+            stderr_log.display()
+        )))
+    } else {
+        Err(io::Error::other(trimmed.to_owned()))
+    }
+}
+
+/// Write readiness status to the inherited ready fd and close it.
+pub fn notify_ready(ready_fd: RawFd, msg: &str) {
+    let mut f = unsafe { File::from_raw_fd(ready_fd) };
+    let _ = io::Write::write_all(&mut f, format!("{msg}\n").as_bytes());
+    let _ = io::Write::flush(&mut f);
+}
+
+/// Helper to create a wake pipe `(read, write)` with `CLOEXEC` and `NONBLOCK`.
+pub fn wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let (r, w) = rustix::pipe::pipe()?;
+    rustix::io::fcntl_setfd(&r, FdFlags::CLOEXEC)?;
+    rustix::io::fcntl_setfd(&w, FdFlags::CLOEXEC)?;
+    set_nonblocking(&r)?;
+    set_nonblocking(&w)?;
+    Ok((r, w))
+}
+
+pub fn ring_wake(fd: &OwnedFd) {
+    let _ = rustix::io::write(fd, &[1u8]);
+}
+
+pub fn drain_wake(fd: &OwnedFd) {
+    let mut buf = [0u8; 64];
+    while let Ok(n) = rustix::io::read(fd, &mut buf) {
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+fn open_master() -> io::Result<OwnedFd> {
+    #[cfg(target_os = "linux")]
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY;
+    Ok(rustix::pty::openpt(flags)?)
+}
+
+struct ResolvedCommand {
+    program: String,
+    argv0: String,
+    args: Vec<String>,
+}
+
+fn resolve_command(command: &[String], env: &[(String, String)]) -> ResolvedCommand {
+    if let Some((prog, rest)) = command.split_first() {
+        return ResolvedCommand {
+            program: prog.clone(),
+            argv0: prog.clone(),
+            args: rest.to_vec(),
+        };
+    }
+    let shell = env
+        .iter()
+        .find(|(k, _)| k == "SHELL")
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var("SHELL").ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(passwd_shell);
+    let base = Path::new(&shell)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "sh".to_owned());
+    ResolvedCommand {
+        program: shell,
+        argv0: format!("-{base}"),
+        args: Vec::new(),
+    }
+}
+
+fn passwd_shell() -> String {
+    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+        let uid = rustix::process::geteuid().as_raw().to_string();
+        for line in passwd.lines() {
+            let parts: Vec<&str> = line.split(':').collect();
+            if parts.len() >= 7 && parts[2] == uid && !parts[6].is_empty() {
+                return parts[6].to_owned();
+            }
+        }
+    }
+    "/bin/sh".to_owned()
+}
+
+fn spawn_child(
+    cmd: &ResolvedCommand,
+    cwd: Option<&str>,
+    env: &[(String, String)],
+    slave_path: &CStr,
+) -> io::Result<Pid> {
+    let prog_c = cstr(OsStr::new(&cmd.program))?;
+    let argv0_c = cstr(OsStr::new(&cmd.argv0))?;
+    let mut argv_c = Vec::with_capacity(cmd.args.len() + 1);
+    argv_c.push(argv0_c);
+    for a in &cmd.args {
+        argv_c.push(cstr(OsStr::new(a))?);
+    }
+    let mut argv_ptrs: Vec<*mut libc::c_char> =
+        argv_c.iter().map(|s| s.as_ptr().cast_mut()).collect();
+    argv_ptrs.push(ptr::null_mut());
+
+    let env_c = build_env_cstrings(env);
+    let mut env_ptrs: Vec<*mut libc::c_char> =
+        env_c.iter().map(|s| s.as_ptr().cast_mut()).collect();
+    env_ptrs.push(ptr::null_mut());
+
+    let cwd_c = match cwd {
+        Some(dir) if !dir.is_empty() => Some(cstr(OsStr::new(dir))?),
+        _ => None,
+    };
+
+    let mut attrs: MaybeUninit<libc::posix_spawnattr_t> = MaybeUninit::uninit();
+    let mut actions: MaybeUninit<libc::posix_spawn_file_actions_t> = MaybeUninit::uninit();
+
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let rc = libc::posix_spawnattr_init(attrs.as_mut_ptr());
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        let mut attrs = attrs.assume_init();
+        let rc = libc::posix_spawn_file_actions_init(actions.as_mut_ptr());
+        if rc != 0 {
+            libc::posix_spawnattr_destroy(&mut attrs);
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        let mut actions = actions.assume_init();
+
+        libc::posix_spawnattr_setflags(&mut attrs, libc::POSIX_SPAWN_SETSID as libc::c_short);
+        libc::posix_spawn_file_actions_addopen(
+            &mut actions,
+            0,
+            slave_path.as_ptr(),
+            libc::O_RDWR,
+            0,
+        );
+        libc::posix_spawn_file_actions_adddup2(&mut actions, 0, 1);
+        libc::posix_spawn_file_actions_adddup2(&mut actions, 0, 2);
+        if let Some(dir) = &cwd_c {
+            libc::posix_spawn_file_actions_addchdir_np(&mut actions, dir.as_ptr());
+        }
+
+        let mut pid: libc::pid_t = 0;
+        let rc = libc::posix_spawnp(
+            &mut pid,
+            prog_c.as_ptr(),
+            &actions,
+            &attrs,
+            argv_ptrs.as_ptr(),
+            env_ptrs.as_ptr(),
+        );
+        libc::posix_spawn_file_actions_destroy(&mut actions);
+        libc::posix_spawnattr_destroy(&mut attrs);
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        Pid::from_raw(pid).ok_or_else(|| io::Error::other("invalid child pid"))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    unsafe {
+        // On macOS, a dedicated holder process has no AppKit/CoreFoundation threads before
+        // spawning its child, so fork+setsid+TIOCSCTTY is safe and avoids an extra helper.
+        let _ = (attrs, actions);
+        let pid = libc::fork();
+        if pid < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if pid == 0 {
+            libc::setsid();
+            let fd = libc::open(slave_path.as_ptr(), libc::O_RDWR);
+            if fd < 0 {
+                libc::_exit(126);
+            }
+            libc::ioctl(fd, libc::TIOCSCTTY as libc::c_ulong, 0);
+            libc::dup2(fd, 0);
+            libc::dup2(fd, 1);
+            libc::dup2(fd, 2);
+            if fd > 2 {
+                libc::close(fd);
+            }
+            if let Some(dir) = &cwd_c
+                && libc::chdir(dir.as_ptr()) != 0
+            {
+                libc::_exit(126);
+            }
+            libc::execvpe(prog_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+            libc::_exit(127);
+        }
+        Pid::from_raw(pid).ok_or_else(|| io::Error::other("invalid child pid"))
+    }
+}
+
+fn cstr(s: &OsStr) -> io::Result<CString> {
+    CString::new(s.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interior NUL byte"))
+}
+
+fn current_env_cstrings() -> Vec<CString> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| {
+            let mut buf = Vec::with_capacity(k.len() + 1 + v.len());
+            buf.extend_from_slice(k.as_bytes());
+            buf.push(b'=');
+            buf.extend_from_slice(v.as_bytes());
+            CString::new(buf).ok()
+        })
+        .collect()
+}
+
+fn build_env_cstrings(overrides: &[(String, String)]) -> Vec<CString> {
+    let mut map: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = std::collections::BTreeMap::new();
+    for (k, v) in std::env::vars_os() {
+        map.insert(k.as_bytes().to_vec(), v.as_bytes().to_vec());
+    }
+    for (k, v) in overrides {
+        map.insert(k.as_bytes().to_vec(), v.as_bytes().to_vec());
+    }
+    map.entry(b"TERM".to_vec())
+        .or_insert_with(|| b"xterm-256color".to_vec());
+    map.into_iter()
+        .filter_map(|(k, v)| {
+            let mut buf = Vec::with_capacity(k.len() + 1 + v.len());
+            buf.extend_from_slice(&k);
+            buf.push(b'=');
+            buf.extend_from_slice(&v);
+            CString::new(buf).ok()
+        })
+        .collect()
+}

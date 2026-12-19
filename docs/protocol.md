@@ -1,0 +1,97 @@
+# Wire Protocol
+
+`pyttyd` uses two framed binary protocols that share the same framing convention as
+`pytty-pty`'s `remote` module:
+
+```
+frame = length: u32 (LE) | payload: [u8; length]
+payload = tag: u8 | req_id: u64 (LE, 0 when unsolicited) | fields...
+```
+
+Integers are little-endian. Byte slices and UTF-8 strings are prefixed with a `u32` LE
+byte length. Optional values are prefixed with a `u8` (`0` = none, `1` = some).
+Maximum frame payload is `64 MiB`.
+
+## Versioning and forward compatibility
+
+- Connections start with `Hello { major: u16, minor: u16 }`.
+- Current version: `major = 1`, `minor = 0`.
+- Mismatched major version is rejected with `Failed`.
+- Within a major version:
+  - Unknown request tags return `Failed("unknown request")`.
+  - Unknown reply/event tags are dropped by the receiver.
+  - Trailing bytes after known fields are ignored so messages can grow in minor versions.
+
+## Holder protocol (Unix socket, one session)
+
+Path: `<state_dir>/sessions/<id>.sock` (mode `0600` in a `0700` directory, peer UID check).
+
+Requests (client -> holder):
+
+| Tag | Name | Fields |
+|---|---|---|
+| 1 | `Hello` | `major: u16, minor: u16` |
+| 2 | `Info` | (empty) |
+| 3 | `Attach` | `role: u8, from_offset: u64, force_writer: bool, want_snapshot: bool` |
+| 4 | `Detach` | (empty) |
+| 5 | `Input` | `seq: u64, data: bytes` |
+| 6 | `Resize` | `seq: u64, size: PtySize` |
+| 7 | `Ack` | `offset: u64` |
+| 8 | `Report` | `report: StatusReport` |
+| 9 | `History` | `vt: bool` |
+| 10 | `Kill` | `signal: i32` |
+| 11 | `Forget` | (empty) |
+| 12 | `Subscribe` | `enabled: bool` |
+
+Replies and unsolicited messages (holder -> client):
+
+| Tag | Name | Unsolicited | Fields |
+|---|---|---|---|
+| 1 | `Hello` | no | `major: u16, minor: u16, session_id: str` |
+| 2 | `Ok` | no | (empty) |
+| 3 | `Failed` | no | `message: str` |
+| 4 | `Info` | no | `summary: SessionSummary` |
+| 5 | `Attached` | no | `role: u8, offset: u64, snapshot: Option<bytes>, replay: bytes, echo_enabled: bool, size: PtySize, last_input_ack: u64` |
+| 6 | `History` | no | `data: bytes` |
+| 100 | `Output` | yes | `offset: u64, input_ack: u64, echo_enabled: bool, data: bytes` |
+| 101 | `EchoAck` | yes | `input_ack: u64, echo_enabled: bool` |
+| 102 | `Resync` | yes | `offset: u64, snapshot: bytes, echo_enabled: bool, size: PtySize` |
+| 103 | `Event` | yes | `event: SessionEvent` |
+
+## Client protocol (stdio or transport stream, whole machine)
+
+Requests (client -> front):
+
+| Tag | Name | Fields |
+|---|---|---|
+| 1 | `Hello` | `major: u16, minor: u16` |
+| 2 | `Spawn` | `name: Option<str>, command: Vec<str>, cwd: Option<str>, env: Vec<(str, str)>, size: PtySize, tags: Vec<(str, str)>` |
+| 3 | `Sessions` | (empty) |
+| 4 | `Attach` | `session: str, role: u8, from_offset: u64, force_writer: bool, want_snapshot: bool` |
+| 5 | `Detach` | `session: str` |
+| 6 | `Input` | `session: str, seq: u64, data: bytes` |
+| 7 | `Resize` | `session: str, seq: u64, size: PtySize` |
+| 8 | `Ack` | `session: str, offset: u64` |
+| 9 | `Subscribe` | `events: u32` (bitmask: 1 Created, 2 Exited, 4 StatusChanged, 8 AttachedChanged) |
+| 10 | `Report` | `session: str, report: StatusReport` |
+| 11 | `History` | `session: str, vt: bool` |
+| 12 | `Kill` | `session: str, signal: i32` |
+| 13 | `Forget` | `session: str` |
+
+Replies and unsolicited messages (front -> client):
+
+| Tag | Name | Unsolicited | Fields |
+|---|---|---|---|
+| 1 | `Hello` | no | `major: u16, minor: u16` |
+| 2 | `Ok` | no | (empty) |
+| 3 | `Failed` | no | `message: str` |
+| 4 | `Spawned` | no | `summary: SessionSummary` |
+| 5 | `Sessions` | no | `sessions: Vec<SessionSummary>` |
+| 6 | `Attached` | no | `session: str, role: u8, offset: u64, snapshot: Option<bytes>, replay: bytes, echo_enabled: bool, size: PtySize, last_input_ack: u64` |
+| 7 | `History` | no | `session: str, data: bytes` |
+| 100 | `Output` | yes | `session: str, offset: u64, input_ack: u64, echo_enabled: bool, data: bytes` |
+| 101 | `EchoAck` | yes | `session: str, input_ack: u64, echo_enabled: bool` |
+| 102 | `Resync` | yes | `session: str, offset: u64, snapshot: bytes, echo_enabled: bool, size: PtySize` |
+| 103 | `Event` | yes | `event: SessionEvent` |
+
+`SessionSummary` never contains `env`.

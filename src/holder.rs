@@ -1,0 +1,992 @@
+//! Per-session holder process (`pyttyd __holder`).
+//!
+//! Owns one PTY master, one child process, one headless `HolderVt`, one `OutputRing`, and
+//! one Unix domain socket speaking the small, stable holder protocol.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, BufReader, BufWriter};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use parking_lot::{Condvar, Mutex};
+
+use crate::paths;
+use crate::proto::{
+    ExitStatus, HolderReply, HolderRequest, PROTOCOL_MAJOR, PROTOCOL_MINOR, PtySize, SessionEvent,
+    SessionSummary, UNKNOWN_REQUEST, read_frame, write_frame,
+};
+use crate::pty::{self, SpawnedPty};
+use crate::ring::OutputRing;
+use crate::scope;
+use crate::state::{InputDecision, SessionStateMachine};
+use crate::vt::HolderVt;
+
+/// Per-client outbound byte buffer limit before dropping pending `Output` and flagging `Resync`.
+const CLIENT_QUEUE_LIMIT: usize = 512 << 10;
+
+/// Arguments passed to `pyttyd __holder`.
+#[derive(Clone, Debug)]
+pub struct HolderConfig {
+    pub id: String,
+    pub state_dir: PathBuf,
+    pub ready_fd: Option<RawFd>,
+    pub name: Option<String>,
+    pub cwd: Option<String>,
+    pub size: PtySize,
+    pub tags: Vec<(String, String)>,
+    pub command: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+struct ClientQueue {
+    msgs: VecDeque<(u64, HolderReply)>,
+    queued_bytes: usize,
+    needs_resync: bool,
+    closed: bool,
+}
+
+struct ClientHandle {
+    attached: AtomicBool,
+    subscribed: AtomicBool,
+    queue: Mutex<ClientQueue>,
+    cv: Condvar,
+}
+
+impl ClientHandle {
+    fn new() -> Self {
+        Self {
+            attached: AtomicBool::new(false),
+            subscribed: AtomicBool::new(false),
+            queue: Mutex::new(ClientQueue {
+                msgs: VecDeque::new(),
+                queued_bytes: 0,
+                needs_resync: false,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn is_attached(&self) -> bool {
+        self.attached.load(Ordering::Relaxed)
+    }
+
+    fn is_subscribed(&self) -> bool {
+        self.subscribed.load(Ordering::Relaxed)
+    }
+
+    fn set_attached(&self, value: bool) {
+        self.attached.store(value, Ordering::Relaxed);
+    }
+
+    fn set_subscribed(&self, value: bool) {
+        self.subscribed.store(value, Ordering::Relaxed);
+    }
+
+    fn push_reply(&self, req_id: u64, reply: HolderReply) {
+        let mut q = self.queue.lock();
+        if q.closed {
+            return;
+        }
+        q.msgs.push_back((req_id, reply));
+        self.cv.notify_one();
+    }
+
+    fn push_output(&self, offset: u64, input_ack: u64, echo_enabled: bool, data: Vec<u8>) -> bool {
+        let mut q = self.queue.lock();
+        if q.closed {
+            return false;
+        }
+        if q.needs_resync {
+            self.cv.notify_one();
+            return true;
+        }
+        if q.queued_bytes.saturating_add(data.len()) > CLIENT_QUEUE_LIMIT {
+            // Drop stale Output messages only; keep direct replies and events.
+            q.msgs
+                .retain(|(id, msg)| *id != 0 || !matches!(msg, HolderReply::Output { .. }));
+            q.queued_bytes = 0;
+            q.needs_resync = true;
+            self.cv.notify_one();
+            return true;
+        }
+        q.queued_bytes += data.len();
+        q.msgs.push_back((
+            0,
+            HolderReply::Output {
+                offset,
+                input_ack,
+                echo_enabled,
+                data,
+            },
+        ));
+        self.cv.notify_one();
+        false
+    }
+
+    fn push_event(&self, event: SessionEvent) {
+        let mut q = self.queue.lock();
+        if q.closed {
+            return;
+        }
+        q.msgs.push_back((0, HolderReply::Event(event)));
+        self.cv.notify_one();
+    }
+
+    fn close(&self) {
+        let mut q = self.queue.lock();
+        q.closed = true;
+        self.cv.notify_all();
+    }
+}
+
+struct HolderInner {
+    vt: HolderVt,
+    ring: OutputRing,
+    sm: SessionStateMachine,
+    size: PtySize,
+    clients: HashMap<u64, Arc<ClientHandle>>,
+    echo_enabled: bool,
+    foreground_process: Option<String>,
+    last_fg_poll: Instant,
+}
+
+struct HolderShared {
+    id: String,
+    name: Option<String>,
+    command: Vec<String>,
+    cwd: Option<String>,
+    tags: Vec<(String, String)>,
+    created_unix_ms: u64,
+    retention: Duration,
+    master: OwnedFd,
+    child_pid: rustix::process::Pid,
+    wake_tx: OwnedFd,
+    shutdown: AtomicBool,
+    next_client_id: AtomicU64,
+    inner: Mutex<HolderInner>,
+}
+
+impl HolderShared {
+    fn summary(&self, inner: &HolderInner) -> SessionSummary {
+        let attached = inner.sm.attached();
+        SessionSummary {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            command: self.command.clone(),
+            cwd: self.cwd.clone(),
+            size: inner.size,
+            tags: self.tags.clone(),
+            created_unix_ms: self.created_unix_ms,
+            state: inner.sm.lifecycle(),
+            has_writer: attached.writer.is_some(),
+            viewer_count: attached.viewers.len() as u32,
+            status: inner.vt.status().cloned(),
+            offset: inner.ring.end_offset(),
+            title: inner.vt.title(),
+            foreground_process: inner.foreground_process.clone(),
+            echo_enabled: inner.echo_enabled,
+        }
+    }
+
+    fn broadcast_event(&self, inner: &HolderInner, event: SessionEvent) {
+        for client in inner.clients.values() {
+            if client.is_subscribed() {
+                client.push_event(event.clone());
+            }
+        }
+    }
+
+    fn broadcast_echo_ack(&self, inner: &HolderInner, input_ack: u64, echo_enabled: bool) {
+        for client in inner.clients.values() {
+            if client.is_attached() {
+                client.push_reply(
+                    0,
+                    HolderReply::EchoAck {
+                        input_ack,
+                        echo_enabled,
+                    },
+                );
+            }
+        }
+    }
+
+    fn write_pty(&self, data: &[u8]) {
+        let mut remaining = data;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !remaining.is_empty() {
+            match rustix::io::write(&self.master, remaining) {
+                Ok(0) => break,
+                Ok(n) => remaining = &remaining[n..],
+                Err(rustix::io::Errno::AGAIN) | Err(rustix::io::Errno::INTR) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    let mut pfd = libc::pollfd {
+                        fd: self.master.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    unsafe {
+                        libc::poll(&mut pfd, 1, 10);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+/// Entrypoint for `pyttyd __holder`.
+pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
+    // Ensure the inherited ready pipe is never leaked to busctl or the PTY child.
+    if let Some(fd) = cfg.ready_fd {
+        let _ = rustix::io::fcntl_setfd(
+            unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) },
+            rustix::io::FdFlags::CLOEXEC,
+        );
+    }
+
+    // Ignore SIGHUP so closing the launcher never kills the holder.
+    unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+    }
+
+    let sessions_dir = match paths::ensure_state_dirs(&cfg.state_dir) {
+        Ok(d) => d,
+        Err(err) => {
+            if let Some(fd) = cfg.ready_fd {
+                pty::notify_ready(fd, &format!("state dir: {err}"));
+            }
+            return Err(err);
+        }
+    };
+    let sock_path = sessions_dir.join(format!("{}.sock", cfg.id));
+    let _ = std::fs::remove_file(&sock_path);
+
+    let listener = match UnixListener::bind(&sock_path) {
+        Ok(l) => l,
+        Err(err) => {
+            if let Some(fd) = cfg.ready_fd {
+                pty::notify_ready(fd, &format!("bind: {err}"));
+            }
+            return Err(err);
+        }
+    };
+    let _ = paths::set_private_socket(&sock_path);
+    listener.set_nonblocking(true)?;
+
+    scope::enter_holder_scope(&cfg.id);
+
+    let mut env = cfg.env.clone();
+    env.push(("PYTTYD_SESSION".to_owned(), cfg.id.clone()));
+    env.push((
+        "PYTTYD_STATE_DIR".to_owned(),
+        cfg.state_dir.to_string_lossy().into_owned(),
+    ));
+
+    let spawned: SpawnedPty = match pty::spawn_pty(&cfg.command, cfg.cwd.as_deref(), &env, cfg.size)
+    {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = std::fs::remove_file(&sock_path);
+            if let Some(fd) = cfg.ready_fd {
+                pty::notify_ready(fd, &format!("spawn: {err}"));
+            }
+            return Err(err);
+        }
+    };
+
+    let vt = match HolderVt::new(cfg.size) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = std::fs::remove_file(&sock_path);
+            if let Some(fd) = cfg.ready_fd {
+                pty::notify_ready(fd, &err);
+            }
+            return Err(io::Error::other(err));
+        }
+    };
+
+    let (wake_rx, wake_tx) = pty::wake_pipe()?;
+    let echo = pty::echo_enabled(&spawned.master);
+    let fg = pty::foreground_process(&spawned.master);
+
+    let shared = Arc::new(HolderShared {
+        id: cfg.id,
+        name: cfg.name,
+        command: spawned.command,
+        cwd: cfg.cwd,
+        tags: cfg.tags,
+        created_unix_ms: paths::now_unix_ms(),
+        retention: Duration::from_secs(paths::retention_secs()),
+        master: spawned.master,
+        child_pid: spawned.pid,
+        wake_tx,
+        shutdown: AtomicBool::new(false),
+        next_client_id: AtomicU64::new(1),
+        inner: Mutex::new(HolderInner {
+            vt,
+            ring: OutputRing::new(paths::ring_bytes()),
+            sm: SessionStateMachine::new(),
+            size: cfg.size,
+            clients: HashMap::new(),
+            echo_enabled: echo,
+            foreground_process: fg,
+            last_fg_poll: Instant::now(),
+        }),
+    });
+
+    if let Some(fd) = cfg.ready_fd {
+        pty::notify_ready(fd, "ok");
+    }
+
+    let reader_shared = shared.clone();
+    let reader_handle = thread::spawn(move || pty_reader_loop(reader_shared, wake_rx));
+
+    accept_loop(shared.clone(), listener);
+    let _ = reader_handle.join();
+    let _ = std::fs::remove_file(&sock_path);
+    Ok(())
+}
+
+fn pty_reader_loop(shared: Arc<HolderShared>, wake_rx: OwnedFd) {
+    let mut buf = [0u8; 32 * 1024];
+    let mut pty_open = true;
+
+    loop {
+        if shared.shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let now = Instant::now();
+        let timeout_ms = {
+            let mut inner = shared.inner.lock();
+            if let Some(seq) = inner.sm.poll_echo_ack(now) {
+                let echo = inner.echo_enabled;
+                shared.broadcast_echo_ack(&inner, seq, echo);
+            }
+            if !pty_open && inner.sm.should_exit(now, shared.retention) {
+                shared.shutdown.store(true, Ordering::Relaxed);
+                break;
+            }
+            // Refresh foreground process periodically while running.
+            if pty_open
+                && now.saturating_duration_since(inner.last_fg_poll) >= Duration::from_secs(2)
+            {
+                inner.last_fg_poll = now;
+                inner.foreground_process = pty::foreground_process(&shared.master);
+            }
+            match inner.sm.next_echo_deadline(now) {
+                Some(d) => d.as_millis().clamp(1, 200) as i32,
+                None if pty_open => 100,
+                None => 200,
+            }
+        };
+
+        let mut pfds = [
+            libc::pollfd {
+                fd: if pty_open {
+                    shared.master.as_raw_fd()
+                } else {
+                    -1
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_rx.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        if rc < 0 {
+            continue;
+        }
+
+        if pfds[1].revents != 0 {
+            pty::drain_wake(&wake_rx);
+        }
+
+        if pty_open && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            loop {
+                match rustix::io::read(&shared.master, &mut buf) {
+                    Ok(0) => {
+                        pty_open = false;
+                        break;
+                    }
+                    Ok(n) => {
+                        let chunk = &buf[..n];
+                        let echo = pty::echo_enabled(&shared.master);
+                        let replies_to_send = {
+                            let mut inner = shared.inner.lock();
+                            let outcome = inner.vt.feed(chunk);
+                            inner.ring.push(chunk);
+                            inner.echo_enabled = echo;
+                            let offset = inner.ring.end_offset();
+                            let input_ack = inner.sm.last_input_ack();
+
+                            if outcome.status_changed {
+                                shared.broadcast_event(
+                                    &inner,
+                                    SessionEvent::StatusChanged {
+                                        session: shared.id.clone(),
+                                        status: outcome.status,
+                                    },
+                                );
+                            }
+
+                            let client_ids: Vec<(u64, Arc<ClientHandle>)> = inner
+                                .clients
+                                .iter()
+                                .filter(|(_, c)| c.is_attached())
+                                .map(|(&id, c)| (id, c.clone()))
+                                .collect();
+                            for (cid, handle) in client_ids {
+                                let overflowed =
+                                    handle.push_output(offset, input_ack, echo, chunk.to_vec());
+                                if overflowed {
+                                    inner.sm.mark_needs_resync(cid);
+                                }
+                            }
+
+                            // Only answer VT queries when no writer is attached, avoiding
+                            // duplicate replies while preventing detached programs from hanging.
+                            if !inner.sm.has_writer() && !outcome.replies.is_empty() {
+                                Some(outcome.replies)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(replies) = replies_to_send {
+                            shared.write_pty(&replies);
+                        }
+                    }
+                    Err(rustix::io::Errno::AGAIN) => break,
+                    Err(rustix::io::Errno::INTR) => continue,
+                    // Linux returns EIO when the PTY slave closes.
+                    Err(rustix::io::Errno::IO) => {
+                        pty_open = false;
+                        break;
+                    }
+                    Err(_) => {
+                        pty_open = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Check if child exited (whether or not PTY reported EOF yet).
+        if let Ok(Some(status)) = pty::try_wait(shared.child_pid) {
+            record_exit(&shared, status);
+            if !pty_open {
+                let inner = shared.inner.lock();
+                if inner.sm.should_exit(Instant::now(), shared.retention) {
+                    shared.shutdown.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        } else if !pty_open {
+            // Brief grace wait to reap child status after slave EOF.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let status = loop {
+                if let Ok(Some(st)) = pty::try_wait(shared.child_pid) {
+                    break st;
+                }
+                if Instant::now() >= deadline {
+                    break ExitStatus::code(-1);
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            record_exit(&shared, status);
+        }
+    }
+}
+
+fn record_exit(shared: &HolderShared, status: ExitStatus) {
+    let mut inner = shared.inner.lock();
+    if inner.sm.mark_exited(status, Instant::now()) {
+        shared.broadcast_event(
+            &inner,
+            SessionEvent::Exited {
+                session: shared.id.clone(),
+                status,
+            },
+        );
+    }
+}
+
+fn accept_loop(shared: Arc<HolderShared>, listener: UnixListener) {
+    while !shared.shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if paths::check_peer_uid(&stream).is_err() {
+                    continue;
+                }
+                let _ = stream.set_nonblocking(false);
+                let client_id = shared.next_client_id.fetch_add(1, Ordering::Relaxed);
+                let handle = Arc::new(ClientHandle::new());
+                shared
+                    .inner
+                    .lock()
+                    .clients
+                    .insert(client_id, handle.clone());
+                let s = shared.clone();
+                thread::spawn(move || serve_client(s, client_id, handle, stream));
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                let mut pfd = libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                unsafe {
+                    libc::poll(&mut pfd, 1, 100);
+                }
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+fn serve_client(
+    shared: Arc<HolderShared>,
+    client_id: u64,
+    handle: Arc<ClientHandle>,
+    stream: UnixStream,
+) {
+    let Ok(write_stream) = stream.try_clone() else {
+        cleanup_client(&shared, client_id, &handle);
+        return;
+    };
+
+    let writer_shared = shared.clone();
+    let writer_handle = handle.clone();
+    let writer_thread = thread::spawn(move || {
+        let mut w = BufWriter::new(write_stream);
+        loop {
+            let next = {
+                let mut q = writer_handle.queue.lock();
+                while q.msgs.is_empty() && !q.needs_resync && !q.closed {
+                    writer_handle.cv.wait(&mut q);
+                }
+                if let Some(item) = q.msgs.pop_front() {
+                    if let HolderReply::Output { ref data, .. } = item.1 {
+                        q.queued_bytes = q.queued_bytes.saturating_sub(data.len());
+                    }
+                    Some(Ok(item))
+                } else if q.needs_resync && !q.closed {
+                    q.needs_resync = false;
+                    Some(Err(()))
+                } else {
+                    None
+                }
+            };
+
+            match next {
+                Some(Ok((req_id, reply))) => {
+                    let (tag, body) = reply.encode();
+                    if write_frame(&mut w, tag, req_id, &body).is_err() {
+                        break;
+                    }
+                }
+                Some(Err(())) => {
+                    let resync = {
+                        let mut inner = writer_shared.inner.lock();
+                        let offset = inner.ring.end_offset();
+                        let snapshot = inner.vt.snapshot_vt();
+                        let echo_enabled = inner.echo_enabled;
+                        let size = inner.size;
+                        inner.sm.clear_resync(client_id, offset);
+                        HolderReply::Resync {
+                            offset,
+                            snapshot,
+                            echo_enabled,
+                            size,
+                        }
+                    };
+                    let (tag, body) = resync.encode();
+                    if write_frame(&mut w, tag, 0, &body).is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+    });
+
+    let mut r = BufReader::new(stream);
+    while let Ok(Some(frame)) = read_frame(&mut r) {
+        let req = match HolderRequest::decode(frame.tag, &frame.body) {
+            Ok(Some(req)) => req,
+            Ok(None) => {
+                handle.push_reply(frame.req_id, HolderReply::Failed(UNKNOWN_REQUEST.into()));
+                continue;
+            }
+            Err(err) => {
+                handle.push_reply(frame.req_id, HolderReply::Failed(err.to_string()));
+                continue;
+            }
+        };
+
+        handle_holder_request(&shared, client_id, &handle, frame.req_id, req);
+    }
+
+    cleanup_client(&shared, client_id, &handle);
+    let _ = writer_thread.join();
+}
+
+fn handle_holder_request(
+    shared: &HolderShared,
+    client_id: u64,
+    handle: &Arc<ClientHandle>,
+    req_id: u64,
+    req: HolderRequest,
+) {
+    match req {
+        HolderRequest::Hello { major, .. } => {
+            if major != PROTOCOL_MAJOR {
+                handle.push_reply(
+                    req_id,
+                    HolderReply::Failed(format!(
+                        "protocol major mismatch: client {major}, holder {PROTOCOL_MAJOR}"
+                    )),
+                );
+                return;
+            }
+            handle.push_reply(
+                req_id,
+                HolderReply::Hello {
+                    major: PROTOCOL_MAJOR,
+                    minor: PROTOCOL_MINOR,
+                    session_id: shared.id.clone(),
+                },
+            );
+        }
+        HolderRequest::Info => {
+            let mut inner = shared.inner.lock();
+            inner.foreground_process = pty::foreground_process(&shared.master);
+            let summary = shared.summary(&inner);
+            handle.push_reply(req_id, HolderReply::Info(summary));
+        }
+        HolderRequest::Attach {
+            role,
+            from_offset,
+            force_writer,
+            want_snapshot,
+        } => {
+            let (reply, event) = {
+                let mut inner = shared.inner.lock();
+                let (effective, _demoted, changed) =
+                    inner.sm.attach(client_id, role, from_offset, force_writer);
+                let end_offset = inner.ring.end_offset();
+                let (snapshot, replay) = if from_offset > 0 {
+                    match inner.ring.slice_from(from_offset) {
+                        Some(delta) => (None, delta),
+                        None => (Some(inner.vt.snapshot_vt()), Vec::new()),
+                    }
+                } else if want_snapshot {
+                    (Some(inner.vt.snapshot_vt()), Vec::new())
+                } else {
+                    (None, inner.ring.slice_from(0).unwrap_or_default())
+                };
+                inner.sm.clear_resync(client_id, end_offset);
+                let attached = inner.sm.attached();
+                let event = changed.then(|| SessionEvent::AttachedChanged {
+                    session: shared.id.clone(),
+                    has_writer: attached.writer.is_some(),
+                    viewer_count: attached.viewers.len() as u32,
+                });
+                let reply = HolderReply::Attached {
+                    role: effective,
+                    offset: end_offset,
+                    snapshot,
+                    replay,
+                    echo_enabled: inner.echo_enabled,
+                    size: inner.size,
+                    last_input_ack: inner.sm.last_input_ack(),
+                };
+                (reply, event)
+            };
+            handle.set_attached(true);
+            handle.push_reply(req_id, reply);
+            if let Some(ev) = event {
+                let inner = shared.inner.lock();
+                shared.broadcast_event(&inner, ev);
+            }
+        }
+        HolderRequest::Detach => {
+            handle.set_attached(false);
+            let event = {
+                let mut inner = shared.inner.lock();
+                let changed = inner.sm.detach(client_id);
+                changed.then(|| {
+                    let attached = inner.sm.attached();
+                    SessionEvent::AttachedChanged {
+                        session: shared.id.clone(),
+                        has_writer: attached.writer.is_some(),
+                        viewer_count: attached.viewers.len() as u32,
+                    }
+                })
+            };
+            if let Some(ev) = event {
+                let inner = shared.inner.lock();
+                shared.broadcast_event(&inner, ev);
+            }
+            handle.push_reply(req_id, HolderReply::Ok);
+            pty::ring_wake(&shared.wake_tx);
+        }
+        HolderRequest::Input { seq, data } => {
+            let decision = {
+                let mut inner = shared.inner.lock();
+                let d = inner.sm.accept_input(client_id, seq);
+                if d == InputDecision::Accept && seq > 0 {
+                    inner.sm.note_input_written(seq, Instant::now());
+                }
+                d
+            };
+            match decision {
+                InputDecision::Accept => {
+                    shared.write_pty(&data);
+                    pty::ring_wake(&shared.wake_tx);
+                    if req_id != 0 {
+                        handle.push_reply(req_id, HolderReply::Ok);
+                    }
+                }
+                InputDecision::Duplicate => {
+                    if req_id != 0 {
+                        handle.push_reply(req_id, HolderReply::Ok);
+                    }
+                }
+                InputDecision::NotWriter => {
+                    if req_id != 0 {
+                        handle.push_reply(
+                            req_id,
+                            HolderReply::Failed("not the session writer".into()),
+                        );
+                    }
+                }
+            }
+        }
+        HolderRequest::Resize { seq, size } => {
+            let decision = {
+                let mut inner = shared.inner.lock();
+                let d = inner.sm.accept_input(client_id, seq);
+                if d == InputDecision::Accept {
+                    inner.size = size;
+                    inner.vt.resize(size);
+                }
+                d
+            };
+            match decision {
+                InputDecision::Accept => {
+                    let _ = pty::resize_pty(&shared.master, size);
+                    if req_id != 0 {
+                        handle.push_reply(req_id, HolderReply::Ok);
+                    }
+                }
+                InputDecision::Duplicate => {
+                    if req_id != 0 {
+                        handle.push_reply(req_id, HolderReply::Ok);
+                    }
+                }
+                InputDecision::NotWriter => {
+                    if req_id != 0 {
+                        handle.push_reply(
+                            req_id,
+                            HolderReply::Failed("not the session writer".into()),
+                        );
+                    }
+                }
+            }
+        }
+        HolderRequest::Ack { offset } => {
+            let mut inner = shared.inner.lock();
+            inner.sm.ack_output(client_id, offset);
+        }
+        HolderRequest::Report { report } => {
+            let mut inner = shared.inner.lock();
+            let changed = inner.vt.apply_status(report.clone());
+            if changed {
+                let status = inner.vt.status().cloned();
+                shared.broadcast_event(
+                    &inner,
+                    SessionEvent::StatusChanged {
+                        session: shared.id.clone(),
+                        status,
+                    },
+                );
+            }
+            handle.push_reply(req_id, HolderReply::Ok);
+        }
+        HolderRequest::History { vt } => {
+            let data = {
+                let inner = shared.inner.lock();
+                if vt {
+                    inner.vt.history_vt()
+                } else {
+                    inner.vt.history_plain()
+                }
+            };
+            handle.push_reply(req_id, HolderReply::History(data));
+        }
+        HolderRequest::Kill { signal } => {
+            let res = pty::kill_process_group(shared.child_pid, signal);
+            match res {
+                Ok(()) => handle.push_reply(req_id, HolderReply::Ok),
+                Err(err) => handle.push_reply(req_id, HolderReply::Failed(err.to_string())),
+            }
+        }
+        HolderRequest::Forget => {
+            let ok = {
+                let mut inner = shared.inner.lock();
+                inner.sm.forget()
+            };
+            if ok {
+                handle.push_reply(req_id, HolderReply::Ok);
+                pty::ring_wake(&shared.wake_tx);
+            } else {
+                handle.push_reply(
+                    req_id,
+                    HolderReply::Failed("cannot forget a running session".into()),
+                );
+            }
+        }
+        HolderRequest::Subscribe { enabled } => {
+            handle.set_subscribed(enabled);
+            handle.push_reply(req_id, HolderReply::Ok);
+        }
+    }
+}
+
+fn cleanup_client(shared: &HolderShared, client_id: u64, handle: &Arc<ClientHandle>) {
+    handle.close();
+    let event = {
+        let mut inner = shared.inner.lock();
+        inner.clients.remove(&client_id);
+        let changed = inner.sm.detach(client_id);
+        changed.then(|| {
+            let attached = inner.sm.attached();
+            SessionEvent::AttachedChanged {
+                session: shared.id.clone(),
+                has_writer: attached.writer.is_some(),
+                viewer_count: attached.viewers.len() as u32,
+            }
+        })
+    };
+    if let Some(ev) = event {
+        let inner = shared.inner.lock();
+        shared.broadcast_event(&inner, ev);
+    }
+    pty::ring_wake(&shared.wake_tx);
+}
+
+/// Connect to an existing holder socket, verify peer UID, and perform the `Hello` handshake.
+pub fn connect_holder(path: &Path) -> io::Result<(UnixStream, String)> {
+    let stream = UnixStream::connect(path)?;
+    paths::check_peer_uid(&stream)?;
+    let (tag, body) = HolderRequest::Hello {
+        major: PROTOCOL_MAJOR,
+        minor: PROTOCOL_MINOR,
+    }
+    .encode();
+    let mut w = BufWriter::new(stream.try_clone()?);
+    write_frame(&mut w, tag, 1, &body)?;
+    let mut r = BufReader::new(stream.try_clone()?);
+    let frame = read_frame(&mut r)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "holder closed on hello"))?;
+    match HolderReply::decode(frame.tag, &frame.body)? {
+        Some(HolderReply::Hello {
+            major, session_id, ..
+        }) if major == PROTOCOL_MAJOR => Ok((stream, session_id)),
+        Some(HolderReply::Failed(msg)) => Err(io::Error::other(msg)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected hello reply from holder",
+        )),
+    }
+}
+
+/// Query a holder's `SessionSummary` with a short one-shot connection.
+pub fn query_holder_info(path: &Path) -> io::Result<SessionSummary> {
+    let (stream, _) = connect_holder(path)?;
+    let mut w = BufWriter::new(stream.try_clone()?);
+    let (tag, body) = HolderRequest::Info.encode();
+    write_frame(&mut w, tag, 2, &body)?;
+    let mut r = BufReader::new(stream);
+    let frame = read_frame(&mut r)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "holder closed on info"))?;
+    match HolderReply::decode(frame.tag, &frame.body)? {
+        Some(HolderReply::Info(summary)) => Ok(summary),
+        Some(HolderReply::Failed(msg)) => Err(io::Error::other(msg)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected info reply",
+        )),
+    }
+}
+
+/// Spawn a new detached holder process via `current_exe() __holder`.
+pub fn spawn_holder_process(
+    state_dir: &Path,
+    name: Option<&str>,
+    command: &[String],
+    cwd: Option<&str>,
+    env: &[(String, String)],
+    size: PtySize,
+    tags: &[(String, String)],
+) -> io::Result<String> {
+    let _ = paths::ensure_state_dirs(state_dir)?;
+    let id = paths::generate_session_id();
+    let exe = std::env::current_exe()?;
+    let log_path = state_dir.join("holder.log");
+
+    let mut args = vec![
+        "__holder".to_owned(),
+        "--id".to_owned(),
+        id.clone(),
+        "--state-dir".to_owned(),
+        state_dir.to_string_lossy().into_owned(),
+        "--rows".to_owned(),
+        size.rows.to_string(),
+        "--cols".to_owned(),
+        size.cols.to_string(),
+        "--pixel-width".to_owned(),
+        size.pixel_width.to_string(),
+        "--pixel-height".to_owned(),
+        size.pixel_height.to_string(),
+    ];
+    if let Some(n) = name {
+        args.push("--name".to_owned());
+        args.push(n.to_owned());
+    }
+    if let Some(c) = cwd {
+        args.push("--cwd".to_owned());
+        args.push(c.to_owned());
+    }
+    for (k, v) in tags {
+        args.push("--tag".to_owned());
+        args.push(format!("{k}={v}"));
+    }
+    for (k, v) in env {
+        args.push("--env".to_owned());
+        args.push(format!("{k}={v}"));
+    }
+    if !command.is_empty() {
+        args.push("--".to_owned());
+        args.extend(command.iter().cloned());
+    }
+
+    pty::spawn_detached_holder(&exe, &args, &log_path)?;
+    Ok(id)
+}

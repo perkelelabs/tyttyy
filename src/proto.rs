@@ -1,0 +1,1380 @@
+//! Binary wire framing for the holder protocol and the client protocol.
+//!
+//! Matches `pytty-pty`'s `remote` module:
+//! `frame = u32_le(payload_len) | payload`
+//! `payload = u8(tag) | u64_le(req_id, 0 when unsolicited) | fields...`
+//!
+//! Within a major version, trailing bytes after known fields are ignored, unknown
+//! requests receive `Failed("unknown request")`, and unknown replies are dropped.
+
+use std::io::{self, Read, Write};
+
+use crate::osc::{BlockedKind, ProgramState, ProgramStatusReport};
+
+pub const PROTOCOL_MAJOR: u16 = 1;
+pub const PROTOCOL_MINOR: u16 = 0;
+
+/// Maximum payload size of one frame (64 MiB).
+pub const MAX_FRAME: usize = 64 << 20;
+
+pub const UNKNOWN_REQUEST: &str = "unknown request";
+
+/// Subscription event bitmask flags for `ClientRequest::Subscribe`.
+pub const EVENT_CREATED: u32 = 1 << 0;
+pub const EVENT_EXITED: u32 = 1 << 1;
+pub const EVENT_STATUS_CHANGED: u32 = 1 << 2;
+pub const EVENT_ATTACHED_CHANGED: u32 = 1 << 3;
+pub const EVENT_ALL: u32 =
+    EVENT_CREATED | EVENT_EXITED | EVENT_STATUS_CHANGED | EVENT_ATTACHED_CHANGED;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtySize {
+    pub rows: u16,
+    pub cols: u16,
+    pub pixel_width: u16,
+    pub pixel_height: u16,
+}
+
+impl Default for PtySize {
+    fn default() -> Self {
+        Self {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExitStatus {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+impl ExitStatus {
+    pub fn code(code: i32) -> Self {
+        Self {
+            code: Some(code),
+            signal: None,
+        }
+    }
+
+    pub fn signal(sig: i32) -> Self {
+        Self {
+            code: None,
+            signal: Some(sig),
+        }
+    }
+
+    pub fn success(self) -> bool {
+        self.code == Some(0) && self.signal.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionLifecycle {
+    Running,
+    Exited(ExitStatus),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Writer,
+    Viewer,
+}
+
+impl Role {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Writer => 0,
+            Self::Viewer => 1,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Writer),
+            1 => Some(Self::Viewer),
+            _ => None,
+        }
+    }
+}
+
+/// Public session metadata. Never contains `env`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub id: String,
+    pub name: Option<String>,
+    pub command: Vec<String>,
+    pub cwd: Option<String>,
+    pub size: PtySize,
+    pub tags: Vec<(String, String)>,
+    pub created_unix_ms: u64,
+    pub state: SessionLifecycle,
+    pub has_writer: bool,
+    pub viewer_count: u32,
+    pub status: Option<ProgramStatusReport>,
+    pub offset: u64,
+    pub title: String,
+    pub foreground_process: Option<String>,
+    pub echo_enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionEvent {
+    Created(SessionSummary),
+    Exited {
+        session: String,
+        status: ExitStatus,
+    },
+    StatusChanged {
+        session: String,
+        status: Option<ProgramStatusReport>,
+    },
+    AttachedChanged {
+        session: String,
+        has_writer: bool,
+        viewer_count: u32,
+    },
+}
+
+impl SessionEvent {
+    pub fn bit(&self) -> u32 {
+        match self {
+            Self::Created(_) => EVENT_CREATED,
+            Self::Exited { .. } => EVENT_EXITED,
+            Self::StatusChanged { .. } => EVENT_STATUS_CHANGED,
+            Self::AttachedChanged { .. } => EVENT_ATTACHED_CHANGED,
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        match self {
+            Self::Created(s) => &s.id,
+            Self::Exited { session, .. }
+            | Self::StatusChanged { session, .. }
+            | Self::AttachedChanged { session, .. } => session,
+        }
+    }
+}
+
+/// A raw decoded frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawFrame {
+    pub tag: u8,
+    pub req_id: u64,
+    pub body: Vec<u8>,
+}
+
+pub fn write_frame(w: &mut impl Write, tag: u8, req_id: u64, body: &[u8]) -> io::Result<()> {
+    let payload_len = 1usize
+        .checked_add(8)
+        .and_then(|n| n.checked_add(body.len()))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
+    if payload_len > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "frame exceeds MAX_FRAME",
+        ));
+    }
+    w.write_all(&(payload_len as u32).to_le_bytes())?;
+    w.write_all(&[tag])?;
+    w.write_all(&req_id.to_le_bytes())?;
+    w.write_all(body)?;
+    w.flush()
+}
+
+/// Read one frame; returns `Ok(None)` on clean EOF before the length header.
+pub fn read_frame(r: &mut impl Read) -> io::Result<Option<RawFrame>> {
+    let mut len_buf = [0u8; 4];
+    match r.read_exact(&mut len_buf) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let payload_len = u32::from_le_bytes(len_buf) as usize;
+    if !(9..=MAX_FRAME).contains(&payload_len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid frame length {payload_len}"),
+        ));
+    }
+    let mut payload = vec![0u8; payload_len];
+    r.read_exact(&mut payload)?;
+    let tag = payload[0];
+    let req_id = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+    let body = payload[9..].to_vec();
+    Ok(Some(RawFrame { tag, req_id, body }))
+}
+
+// ---- Encoding / decoding helpers --------------------------------------------------------
+
+struct Enc(Vec<u8>);
+
+impl Enc {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn bool(&mut self, v: bool) {
+        self.u8(u8::from(v));
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i32(&mut self, v: i32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.u32(b.len() as u32);
+        self.0.extend_from_slice(b);
+    }
+    fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+    fn opt_str(&mut self, s: &Option<String>) {
+        match s {
+            None => self.u8(0),
+            Some(s) => {
+                self.u8(1);
+                self.str(s);
+            }
+        }
+    }
+    fn opt_bytes(&mut self, b: &Option<Vec<u8>>) {
+        match b {
+            None => self.u8(0),
+            Some(b) => {
+                self.u8(1);
+                self.bytes(b);
+            }
+        }
+    }
+    fn opt_i32(&mut self, v: Option<i32>) {
+        match v {
+            None => self.u8(0),
+            Some(v) => {
+                self.u8(1);
+                self.i32(v);
+            }
+        }
+    }
+    fn opt_u8(&mut self, v: Option<u8>) {
+        match v {
+            None => self.u8(0),
+            Some(v) => {
+                self.u8(1);
+                self.u8(v);
+            }
+        }
+    }
+    fn size(&mut self, s: PtySize) {
+        self.u16(s.rows);
+        self.u16(s.cols);
+        self.u16(s.pixel_width);
+        self.u16(s.pixel_height);
+    }
+    fn exit_status(&mut self, s: ExitStatus) {
+        self.opt_i32(s.code);
+        self.opt_i32(s.signal);
+    }
+    fn lifecycle(&mut self, l: SessionLifecycle) {
+        match l {
+            SessionLifecycle::Running => self.u8(0),
+            SessionLifecycle::Exited(st) => {
+                self.u8(1);
+                self.exit_status(st);
+            }
+        }
+    }
+    fn status_report(&mut self, r: &ProgramStatusReport) {
+        self.opt_str(&r.id);
+        self.u8(r.state.to_u8());
+        self.opt_u8(r.kind.map(BlockedKind::to_u8));
+        self.opt_u8(r.progress);
+        self.opt_str(&r.app);
+        self.opt_str(&r.title);
+        self.opt_str(&r.msg);
+    }
+    fn opt_status(&mut self, r: &Option<ProgramStatusReport>) {
+        match r {
+            None => self.u8(0),
+            Some(r) => {
+                self.u8(1);
+                self.status_report(r);
+            }
+        }
+    }
+    fn str_vec(&mut self, items: &[String]) {
+        self.u32(items.len() as u32);
+        for item in items {
+            self.str(item);
+        }
+    }
+    fn kv_vec(&mut self, items: &[(String, String)]) {
+        self.u32(items.len() as u32);
+        for (k, v) in items {
+            self.str(k);
+            self.str(v);
+        }
+    }
+    fn summary(&mut self, s: &SessionSummary) {
+        self.str(&s.id);
+        self.opt_str(&s.name);
+        self.str_vec(&s.command);
+        self.opt_str(&s.cwd);
+        self.size(s.size);
+        self.kv_vec(&s.tags);
+        self.u64(s.created_unix_ms);
+        self.lifecycle(s.state);
+        self.bool(s.has_writer);
+        self.u32(s.viewer_count);
+        self.opt_status(&s.status);
+        self.u64(s.offset);
+        self.str(&s.title);
+        self.opt_str(&s.foreground_process);
+        self.bool(s.echo_enabled);
+    }
+    fn event(&mut self, e: &SessionEvent) {
+        match e {
+            SessionEvent::Created(s) => {
+                self.u8(1);
+                self.summary(s);
+            }
+            SessionEvent::Exited { session, status } => {
+                self.u8(2);
+                self.str(session);
+                self.exit_status(*status);
+            }
+            SessionEvent::StatusChanged { session, status } => {
+                self.u8(3);
+                self.str(session);
+                self.opt_status(status);
+            }
+            SessionEvent::AttachedChanged {
+                session,
+                has_writer,
+                viewer_count,
+            } => {
+                self.u8(4);
+                self.str(session);
+                self.bool(*has_writer);
+                self.u32(*viewer_count);
+            }
+        }
+    }
+    fn finish(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+struct Dec<'a>(&'a [u8]);
+
+impl<'a> Dec<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self(buf)
+    }
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        if self.0.len() < n {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated frame",
+            ));
+        }
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Ok(head)
+    }
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn bool(&mut self) -> io::Result<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            v => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid bool {v}"),
+            )),
+        }
+    }
+    fn u16(&mut self) -> io::Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn i32(&mut self) -> io::Result<i32> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn bytes(&mut self) -> io::Result<Vec<u8>> {
+        let len = self.u32()? as usize;
+        if len > MAX_FRAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "field exceeds MAX_FRAME",
+            ));
+        }
+        Ok(self.take(len)?.to_vec())
+    }
+    fn str(&mut self) -> io::Result<String> {
+        String::from_utf8(self.bytes()?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf-8"))
+    }
+    fn opt_str(&mut self) -> io::Result<Option<String>> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.str()?)),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid option")),
+        }
+    }
+    fn opt_bytes(&mut self) -> io::Result<Option<Vec<u8>>> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.bytes()?)),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid option")),
+        }
+    }
+    fn opt_i32(&mut self) -> io::Result<Option<i32>> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.i32()?)),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid option")),
+        }
+    }
+    fn opt_u8(&mut self) -> io::Result<Option<u8>> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.u8()?)),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid option")),
+        }
+    }
+    fn role(&mut self) -> io::Result<Role> {
+        Role::from_u8(self.u8()?)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid role"))
+    }
+    fn size(&mut self) -> io::Result<PtySize> {
+        Ok(PtySize {
+            rows: self.u16()?,
+            cols: self.u16()?,
+            pixel_width: self.u16()?,
+            pixel_height: self.u16()?,
+        })
+    }
+    fn exit_status(&mut self) -> io::Result<ExitStatus> {
+        Ok(ExitStatus {
+            code: self.opt_i32()?,
+            signal: self.opt_i32()?,
+        })
+    }
+    fn lifecycle(&mut self) -> io::Result<SessionLifecycle> {
+        match self.u8()? {
+            0 => Ok(SessionLifecycle::Running),
+            1 => Ok(SessionLifecycle::Exited(self.exit_status()?)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid lifecycle",
+            )),
+        }
+    }
+    fn status_report(&mut self) -> io::Result<ProgramStatusReport> {
+        let id = self.opt_str()?;
+        let state = ProgramState::from_u8(self.u8()?)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid program state"))?;
+        let kind = match self.opt_u8()? {
+            None => None,
+            Some(v) => Some(BlockedKind::from_u8(v).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid blocked kind")
+            })?),
+        };
+        let progress = self.opt_u8()?;
+        let app = self.opt_str()?;
+        let title = self.opt_str()?;
+        let msg = self.opt_str()?;
+        Ok(ProgramStatusReport {
+            id,
+            state,
+            kind,
+            progress,
+            app,
+            title,
+            msg,
+        })
+    }
+    fn opt_status(&mut self) -> io::Result<Option<ProgramStatusReport>> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.status_report()?)),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid option")),
+        }
+    }
+    fn str_vec(&mut self) -> io::Result<Vec<String>> {
+        let count = self.u32()? as usize;
+        let mut out = Vec::with_capacity(count.min(1024));
+        for _ in 0..count {
+            out.push(self.str()?);
+        }
+        Ok(out)
+    }
+    fn kv_vec(&mut self) -> io::Result<Vec<(String, String)>> {
+        let count = self.u32()? as usize;
+        let mut out = Vec::with_capacity(count.min(1024));
+        for _ in 0..count {
+            out.push((self.str()?, self.str()?));
+        }
+        Ok(out)
+    }
+    fn summary(&mut self) -> io::Result<SessionSummary> {
+        Ok(SessionSummary {
+            id: self.str()?,
+            name: self.opt_str()?,
+            command: self.str_vec()?,
+            cwd: self.opt_str()?,
+            size: self.size()?,
+            tags: self.kv_vec()?,
+            created_unix_ms: self.u64()?,
+            state: self.lifecycle()?,
+            has_writer: self.bool()?,
+            viewer_count: self.u32()?,
+            status: self.opt_status()?,
+            offset: self.u64()?,
+            title: self.str()?,
+            foreground_process: self.opt_str()?,
+            echo_enabled: self.bool()?,
+        })
+    }
+    fn event(&mut self) -> io::Result<SessionEvent> {
+        match self.u8()? {
+            1 => Ok(SessionEvent::Created(self.summary()?)),
+            2 => Ok(SessionEvent::Exited {
+                session: self.str()?,
+                status: self.exit_status()?,
+            }),
+            3 => Ok(SessionEvent::StatusChanged {
+                session: self.str()?,
+                status: self.opt_status()?,
+            }),
+            4 => Ok(SessionEvent::AttachedChanged {
+                session: self.str()?,
+                has_writer: self.bool()?,
+                viewer_count: self.u32()?,
+            }),
+            v => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown event kind {v}"),
+            )),
+        }
+    }
+}
+
+// ---- Holder Protocol --------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HolderRequest {
+    Hello {
+        major: u16,
+        minor: u16,
+    },
+    Info,
+    Attach {
+        role: Role,
+        from_offset: u64,
+        force_writer: bool,
+        want_snapshot: bool,
+    },
+    Detach,
+    Input {
+        seq: u64,
+        data: Vec<u8>,
+    },
+    Resize {
+        seq: u64,
+        size: PtySize,
+    },
+    Ack {
+        offset: u64,
+    },
+    Report {
+        report: ProgramStatusReport,
+    },
+    History {
+        vt: bool,
+    },
+    Kill {
+        signal: i32,
+    },
+    Forget,
+    Subscribe {
+        enabled: bool,
+    },
+}
+
+impl HolderRequest {
+    pub fn encode(&self) -> (u8, Vec<u8>) {
+        let mut e = Enc::new();
+        let tag = match self {
+            Self::Hello { major, minor } => {
+                e.u16(*major);
+                e.u16(*minor);
+                1
+            }
+            Self::Info => 2,
+            Self::Attach {
+                role,
+                from_offset,
+                force_writer,
+                want_snapshot,
+            } => {
+                e.u8(role.to_u8());
+                e.u64(*from_offset);
+                e.bool(*force_writer);
+                e.bool(*want_snapshot);
+                3
+            }
+            Self::Detach => 4,
+            Self::Input { seq, data } => {
+                e.u64(*seq);
+                e.bytes(data);
+                5
+            }
+            Self::Resize { seq, size } => {
+                e.u64(*seq);
+                e.size(*size);
+                6
+            }
+            Self::Ack { offset } => {
+                e.u64(*offset);
+                7
+            }
+            Self::Report { report } => {
+                e.status_report(report);
+                8
+            }
+            Self::History { vt } => {
+                e.bool(*vt);
+                9
+            }
+            Self::Kill { signal } => {
+                e.i32(*signal);
+                10
+            }
+            Self::Forget => 11,
+            Self::Subscribe { enabled } => {
+                e.bool(*enabled);
+                12
+            }
+        };
+        (tag, e.finish())
+    }
+
+    /// Returns `Ok(None)` for unknown request tags (forward compatibility).
+    pub fn decode(tag: u8, body: &[u8]) -> io::Result<Option<Self>> {
+        let mut d = Dec::new(body);
+        let req = match tag {
+            1 => Self::Hello {
+                major: d.u16()?,
+                minor: d.u16()?,
+            },
+            2 => Self::Info,
+            3 => Self::Attach {
+                role: d.role()?,
+                from_offset: d.u64()?,
+                force_writer: d.bool()?,
+                want_snapshot: d.bool()?,
+            },
+            4 => Self::Detach,
+            5 => Self::Input {
+                seq: d.u64()?,
+                data: d.bytes()?,
+            },
+            6 => Self::Resize {
+                seq: d.u64()?,
+                size: d.size()?,
+            },
+            7 => Self::Ack { offset: d.u64()? },
+            8 => Self::Report {
+                report: d.status_report()?,
+            },
+            9 => Self::History { vt: d.bool()? },
+            10 => Self::Kill { signal: d.i32()? },
+            11 => Self::Forget,
+            12 => Self::Subscribe { enabled: d.bool()? },
+            _ => return Ok(None),
+        };
+        Ok(Some(req))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HolderReply {
+    Hello {
+        major: u16,
+        minor: u16,
+        session_id: String,
+    },
+    Ok,
+    Failed(String),
+    Info(SessionSummary),
+    Attached {
+        role: Role,
+        offset: u64,
+        snapshot: Option<Vec<u8>>,
+        replay: Vec<u8>,
+        echo_enabled: bool,
+        size: PtySize,
+        last_input_ack: u64,
+    },
+    History(Vec<u8>),
+    Output {
+        offset: u64,
+        input_ack: u64,
+        echo_enabled: bool,
+        data: Vec<u8>,
+    },
+    EchoAck {
+        input_ack: u64,
+        echo_enabled: bool,
+    },
+    Resync {
+        offset: u64,
+        snapshot: Vec<u8>,
+        echo_enabled: bool,
+        size: PtySize,
+    },
+    Event(SessionEvent),
+}
+
+impl HolderReply {
+    pub fn encode(&self) -> (u8, Vec<u8>) {
+        let mut e = Enc::new();
+        let tag = match self {
+            Self::Hello {
+                major,
+                minor,
+                session_id,
+            } => {
+                e.u16(*major);
+                e.u16(*minor);
+                e.str(session_id);
+                1
+            }
+            Self::Ok => 2,
+            Self::Failed(msg) => {
+                e.str(msg);
+                3
+            }
+            Self::Info(summary) => {
+                e.summary(summary);
+                4
+            }
+            Self::Attached {
+                role,
+                offset,
+                snapshot,
+                replay,
+                echo_enabled,
+                size,
+                last_input_ack,
+            } => {
+                e.u8(role.to_u8());
+                e.u64(*offset);
+                e.opt_bytes(snapshot);
+                e.bytes(replay);
+                e.bool(*echo_enabled);
+                e.size(*size);
+                e.u64(*last_input_ack);
+                5
+            }
+            Self::History(data) => {
+                e.bytes(data);
+                6
+            }
+            Self::Output {
+                offset,
+                input_ack,
+                echo_enabled,
+                data,
+            } => {
+                e.u64(*offset);
+                e.u64(*input_ack);
+                e.bool(*echo_enabled);
+                e.bytes(data);
+                100
+            }
+            Self::EchoAck {
+                input_ack,
+                echo_enabled,
+            } => {
+                e.u64(*input_ack);
+                e.bool(*echo_enabled);
+                101
+            }
+            Self::Resync {
+                offset,
+                snapshot,
+                echo_enabled,
+                size,
+            } => {
+                e.u64(*offset);
+                e.bytes(snapshot);
+                e.bool(*echo_enabled);
+                e.size(*size);
+                102
+            }
+            Self::Event(event) => {
+                e.event(event);
+                103
+            }
+        };
+        (tag, e.finish())
+    }
+
+    /// Returns `Ok(None)` for unknown reply/event tags (forward compatibility).
+    pub fn decode(tag: u8, body: &[u8]) -> io::Result<Option<Self>> {
+        let mut d = Dec::new(body);
+        let reply = match tag {
+            1 => Self::Hello {
+                major: d.u16()?,
+                minor: d.u16()?,
+                session_id: d.str()?,
+            },
+            2 => Self::Ok,
+            3 => Self::Failed(d.str()?),
+            4 => Self::Info(d.summary()?),
+            5 => Self::Attached {
+                role: d.role()?,
+                offset: d.u64()?,
+                snapshot: d.opt_bytes()?,
+                replay: d.bytes()?,
+                echo_enabled: d.bool()?,
+                size: d.size()?,
+                last_input_ack: d.u64()?,
+            },
+            6 => Self::History(d.bytes()?),
+            100 => Self::Output {
+                offset: d.u64()?,
+                input_ack: d.u64()?,
+                echo_enabled: d.bool()?,
+                data: d.bytes()?,
+            },
+            101 => Self::EchoAck {
+                input_ack: d.u64()?,
+                echo_enabled: d.bool()?,
+            },
+            102 => Self::Resync {
+                offset: d.u64()?,
+                snapshot: d.bytes()?,
+                echo_enabled: d.bool()?,
+                size: d.size()?,
+            },
+            103 => Self::Event(d.event()?),
+            _ => return Ok(None),
+        };
+        Ok(Some(reply))
+    }
+}
+
+// ---- Client Protocol --------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClientRequest {
+    Hello {
+        major: u16,
+        minor: u16,
+    },
+    Spawn {
+        name: Option<String>,
+        command: Vec<String>,
+        cwd: Option<String>,
+        env: Vec<(String, String)>,
+        size: PtySize,
+        tags: Vec<(String, String)>,
+    },
+    Sessions,
+    Attach {
+        session: String,
+        role: Role,
+        from_offset: u64,
+        force_writer: bool,
+        want_snapshot: bool,
+    },
+    Detach {
+        session: String,
+    },
+    Input {
+        session: String,
+        seq: u64,
+        data: Vec<u8>,
+    },
+    Resize {
+        session: String,
+        seq: u64,
+        size: PtySize,
+    },
+    Ack {
+        session: String,
+        offset: u64,
+    },
+    Subscribe {
+        events: u32,
+    },
+    Report {
+        session: String,
+        report: ProgramStatusReport,
+    },
+    History {
+        session: String,
+        vt: bool,
+    },
+    Kill {
+        session: String,
+        signal: i32,
+    },
+    Forget {
+        session: String,
+    },
+}
+
+impl ClientRequest {
+    pub fn encode(&self) -> (u8, Vec<u8>) {
+        let mut e = Enc::new();
+        let tag = match self {
+            Self::Hello { major, minor } => {
+                e.u16(*major);
+                e.u16(*minor);
+                1
+            }
+            Self::Spawn {
+                name,
+                command,
+                cwd,
+                env,
+                size,
+                tags,
+            } => {
+                e.opt_str(name);
+                e.str_vec(command);
+                e.opt_str(cwd);
+                e.kv_vec(env);
+                e.size(*size);
+                e.kv_vec(tags);
+                2
+            }
+            Self::Sessions => 3,
+            Self::Attach {
+                session,
+                role,
+                from_offset,
+                force_writer,
+                want_snapshot,
+            } => {
+                e.str(session);
+                e.u8(role.to_u8());
+                e.u64(*from_offset);
+                e.bool(*force_writer);
+                e.bool(*want_snapshot);
+                4
+            }
+            Self::Detach { session } => {
+                e.str(session);
+                5
+            }
+            Self::Input { session, seq, data } => {
+                e.str(session);
+                e.u64(*seq);
+                e.bytes(data);
+                6
+            }
+            Self::Resize { session, seq, size } => {
+                e.str(session);
+                e.u64(*seq);
+                e.size(*size);
+                7
+            }
+            Self::Ack { session, offset } => {
+                e.str(session);
+                e.u64(*offset);
+                8
+            }
+            Self::Subscribe { events } => {
+                e.u32(*events);
+                9
+            }
+            Self::Report { session, report } => {
+                e.str(session);
+                e.status_report(report);
+                10
+            }
+            Self::History { session, vt } => {
+                e.str(session);
+                e.bool(*vt);
+                11
+            }
+            Self::Kill { session, signal } => {
+                e.str(session);
+                e.i32(*signal);
+                12
+            }
+            Self::Forget { session } => {
+                e.str(session);
+                13
+            }
+        };
+        (tag, e.finish())
+    }
+
+    /// Returns `Ok(None)` for unknown request tags (forward compatibility).
+    pub fn decode(tag: u8, body: &[u8]) -> io::Result<Option<Self>> {
+        let mut d = Dec::new(body);
+        let req = match tag {
+            1 => Self::Hello {
+                major: d.u16()?,
+                minor: d.u16()?,
+            },
+            2 => Self::Spawn {
+                name: d.opt_str()?,
+                command: d.str_vec()?,
+                cwd: d.opt_str()?,
+                env: d.kv_vec()?,
+                size: d.size()?,
+                tags: d.kv_vec()?,
+            },
+            3 => Self::Sessions,
+            4 => Self::Attach {
+                session: d.str()?,
+                role: d.role()?,
+                from_offset: d.u64()?,
+                force_writer: d.bool()?,
+                want_snapshot: d.bool()?,
+            },
+            5 => Self::Detach { session: d.str()? },
+            6 => Self::Input {
+                session: d.str()?,
+                seq: d.u64()?,
+                data: d.bytes()?,
+            },
+            7 => Self::Resize {
+                session: d.str()?,
+                seq: d.u64()?,
+                size: d.size()?,
+            },
+            8 => Self::Ack {
+                session: d.str()?,
+                offset: d.u64()?,
+            },
+            9 => Self::Subscribe { events: d.u32()? },
+            10 => Self::Report {
+                session: d.str()?,
+                report: d.status_report()?,
+            },
+            11 => Self::History {
+                session: d.str()?,
+                vt: d.bool()?,
+            },
+            12 => Self::Kill {
+                session: d.str()?,
+                signal: d.i32()?,
+            },
+            13 => Self::Forget { session: d.str()? },
+            _ => return Ok(None),
+        };
+        Ok(Some(req))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClientReply {
+    Hello {
+        major: u16,
+        minor: u16,
+    },
+    Ok,
+    Failed(String),
+    Spawned(SessionSummary),
+    Sessions(Vec<SessionSummary>),
+    Attached {
+        session: String,
+        role: Role,
+        offset: u64,
+        snapshot: Option<Vec<u8>>,
+        replay: Vec<u8>,
+        echo_enabled: bool,
+        size: PtySize,
+        last_input_ack: u64,
+    },
+    History {
+        session: String,
+        data: Vec<u8>,
+    },
+    Output {
+        session: String,
+        offset: u64,
+        input_ack: u64,
+        echo_enabled: bool,
+        data: Vec<u8>,
+    },
+    EchoAck {
+        session: String,
+        input_ack: u64,
+        echo_enabled: bool,
+    },
+    Resync {
+        session: String,
+        offset: u64,
+        snapshot: Vec<u8>,
+        echo_enabled: bool,
+        size: PtySize,
+    },
+    Event(SessionEvent),
+}
+
+impl ClientReply {
+    pub fn encode(&self) -> (u8, Vec<u8>) {
+        let mut e = Enc::new();
+        let tag = match self {
+            Self::Hello { major, minor } => {
+                e.u16(*major);
+                e.u16(*minor);
+                1
+            }
+            Self::Ok => 2,
+            Self::Failed(msg) => {
+                e.str(msg);
+                3
+            }
+            Self::Spawned(summary) => {
+                e.summary(summary);
+                4
+            }
+            Self::Sessions(sessions) => {
+                e.u32(sessions.len() as u32);
+                for s in sessions {
+                    e.summary(s);
+                }
+                5
+            }
+            Self::Attached {
+                session,
+                role,
+                offset,
+                snapshot,
+                replay,
+                echo_enabled,
+                size,
+                last_input_ack,
+            } => {
+                e.str(session);
+                e.u8(role.to_u8());
+                e.u64(*offset);
+                e.opt_bytes(snapshot);
+                e.bytes(replay);
+                e.bool(*echo_enabled);
+                e.size(*size);
+                e.u64(*last_input_ack);
+                6
+            }
+            Self::History { session, data } => {
+                e.str(session);
+                e.bytes(data);
+                7
+            }
+            Self::Output {
+                session,
+                offset,
+                input_ack,
+                echo_enabled,
+                data,
+            } => {
+                e.str(session);
+                e.u64(*offset);
+                e.u64(*input_ack);
+                e.bool(*echo_enabled);
+                e.bytes(data);
+                100
+            }
+            Self::EchoAck {
+                session,
+                input_ack,
+                echo_enabled,
+            } => {
+                e.str(session);
+                e.u64(*input_ack);
+                e.bool(*echo_enabled);
+                101
+            }
+            Self::Resync {
+                session,
+                offset,
+                snapshot,
+                echo_enabled,
+                size,
+            } => {
+                e.str(session);
+                e.u64(*offset);
+                e.bytes(snapshot);
+                e.bool(*echo_enabled);
+                e.size(*size);
+                102
+            }
+            Self::Event(event) => {
+                e.event(event);
+                103
+            }
+        };
+        (tag, e.finish())
+    }
+
+    /// Returns `Ok(None)` for unknown reply/event tags (forward compatibility).
+    pub fn decode(tag: u8, body: &[u8]) -> io::Result<Option<Self>> {
+        let mut d = Dec::new(body);
+        let reply = match tag {
+            1 => Self::Hello {
+                major: d.u16()?,
+                minor: d.u16()?,
+            },
+            2 => Self::Ok,
+            3 => Self::Failed(d.str()?),
+            4 => Self::Spawned(d.summary()?),
+            5 => {
+                let count = d.u32()? as usize;
+                let mut sessions = Vec::with_capacity(count.min(1024));
+                for _ in 0..count {
+                    sessions.push(d.summary()?);
+                }
+                Self::Sessions(sessions)
+            }
+            6 => Self::Attached {
+                session: d.str()?,
+                role: d.role()?,
+                offset: d.u64()?,
+                snapshot: d.opt_bytes()?,
+                replay: d.bytes()?,
+                echo_enabled: d.bool()?,
+                size: d.size()?,
+                last_input_ack: d.u64()?,
+            },
+            7 => Self::History {
+                session: d.str()?,
+                data: d.bytes()?,
+            },
+            100 => Self::Output {
+                session: d.str()?,
+                offset: d.u64()?,
+                input_ack: d.u64()?,
+                echo_enabled: d.bool()?,
+                data: d.bytes()?,
+            },
+            101 => Self::EchoAck {
+                session: d.str()?,
+                input_ack: d.u64()?,
+                echo_enabled: d.bool()?,
+            },
+            102 => Self::Resync {
+                session: d.str()?,
+                offset: d.u64()?,
+                snapshot: d.bytes()?,
+                echo_enabled: d.bool()?,
+                size: d.size()?,
+            },
+            103 => Self::Event(d.event()?),
+            _ => return Ok(None),
+        };
+        Ok(Some(reply))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn sample_summary() -> SessionSummary {
+        SessionSummary {
+            id: "0123456789abcdef".into(),
+            name: Some("dev".into()),
+            command: vec!["/bin/zsh".into(), "-l".into()],
+            cwd: Some("/home/user".into()),
+            size: PtySize {
+                rows: 40,
+                cols: 120,
+                pixel_width: 960,
+                pixel_height: 640,
+            },
+            tags: vec![("project".into(), "pyttyd".into())],
+            created_unix_ms: 1_766_000_000_000,
+            state: SessionLifecycle::Running,
+            has_writer: true,
+            viewer_count: 2,
+            status: Some(
+                ProgramStatusReport::new(
+                    None,
+                    ProgramState::Working,
+                    None,
+                    Some(75),
+                    Some("cargo"),
+                    Some("build"),
+                    Some("compiling"),
+                )
+                .unwrap(),
+            ),
+            offset: 4096,
+            title: "pyttyd".into(),
+            foreground_process: Some("cargo".into()),
+            echo_enabled: true,
+        }
+    }
+
+    #[test]
+    fn holder_and_client_roundtrips() {
+        let mut buf = Vec::new();
+        let hreq = HolderRequest::Attach {
+            role: Role::Writer,
+            from_offset: 123,
+            force_writer: true,
+            want_snapshot: true,
+        };
+        let (tag, body) = hreq.encode();
+        write_frame(&mut buf, tag, 42, &body).unwrap();
+        let frame = read_frame(&mut Cursor::new(&buf)).unwrap().unwrap();
+        assert_eq!(frame.req_id, 42);
+        assert_eq!(
+            HolderRequest::decode(frame.tag, &frame.body).unwrap(),
+            Some(hreq)
+        );
+
+        let creply = ClientReply::Sessions(vec![sample_summary()]);
+        let (tag, mut body) = creply.encode();
+        // Forward compatibility: trailing bytes must be ignored.
+        body.extend_from_slice(b"extra-future-field");
+        assert_eq!(ClientReply::decode(tag, &body).unwrap(), Some(creply));
+    }
+
+    #[test]
+    fn unknown_tags_are_tolerated() {
+        assert_eq!(HolderRequest::decode(250, b"xyz").unwrap(), None);
+        assert_eq!(HolderReply::decode(250, b"xyz").unwrap(), None);
+        assert_eq!(ClientRequest::decode(250, b"xyz").unwrap(), None);
+        assert_eq!(ClientReply::decode(250, b"xyz").unwrap(), None);
+    }
+
+    #[test]
+    fn rejects_bad_frame_length() {
+        let bad = 3u32.to_le_bytes();
+        assert!(read_frame(&mut Cursor::new(bad)).is_err());
+        let huge = (MAX_FRAME as u32 + 1).to_le_bytes();
+        assert!(read_frame(&mut Cursor::new(huge)).is_err());
+        assert_eq!(read_frame(&mut Cursor::new([])).unwrap(), None);
+    }
+}

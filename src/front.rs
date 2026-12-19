@@ -1,0 +1,680 @@
+//! Front server (`pyttyd serve`) and machine-wide session discovery helpers.
+//!
+//! Each client connection gets its own front process. The front discovers holders under
+//! `<state_dir>/sessions/*.sock`, spawns new holders via `current_exe() __holder`, and
+//! multiplexes client requests, byte streams, resync snapshots, and session events.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::thread;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+
+use crate::holder;
+use crate::paths;
+use crate::proto::{
+    ClientReply, ClientRequest, EVENT_ALL, HolderReply, HolderRequest, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, SessionEvent, SessionSummary, UNKNOWN_REQUEST, read_frame, write_frame,
+};
+
+/// Scan `<state_dir>/sessions/*.sock`, cleaning up dead sockets, and return all live
+/// session summaries sorted by creation time.
+pub fn list_sessions(state_dir: &Path) -> io::Result<Vec<SessionSummary>> {
+    let dir = paths::sessions_dir(state_dir);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("sock") {
+            continue;
+        }
+        match holder::query_holder_info(&path) {
+            Ok(summary) => out.push(summary),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) =>
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+            Err(_) => {}
+        }
+    }
+    out.sort_by_key(|s| (s.created_unix_ms, s.id.clone()));
+    Ok(out)
+}
+
+/// Resolve a session ID, unique name, or unique prefix to `(session_id, socket_path)`.
+pub fn resolve_session_socket(state_dir: &Path, query: &str) -> Result<(String, PathBuf), String> {
+    let direct = paths::socket_path(state_dir, query);
+    if paths::valid_session_id(query) && direct.exists() {
+        return Ok((query.to_owned(), direct));
+    }
+    let sessions = list_sessions(state_dir).map_err(|e| e.to_string())?;
+    let found = paths::resolve_session_id(&sessions, query)?;
+    let path = paths::socket_path(state_dir, &found.id);
+    Ok((found.id.clone(), path))
+}
+
+/// Run the client protocol server on stdin/stdout (`pyttyd serve`).
+pub fn run_serve(state_dir: PathBuf) -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    serve_stream(state_dir, stdin.lock(), stdout)
+}
+
+struct HolderLink {
+    session_id: String,
+    writer: Mutex<BufWriter<UnixStream>>,
+    next_req: AtomicU64,
+    pending: Mutex<HashMap<u64, Sender<HolderReply>>>,
+    dead: AtomicBool,
+}
+
+impl HolderLink {
+    fn send_no_wait(&self, req: HolderRequest) -> io::Result<()> {
+        let (tag, body) = req.encode();
+        let mut w = self.writer.lock();
+        write_frame(&mut *w, tag, 0, &body)
+    }
+
+    fn call(&self, req: HolderRequest) -> io::Result<HolderReply> {
+        if self.dead.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "holder disconnected",
+            ));
+        }
+        let req_id = self.next_req.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        self.pending.lock().insert(req_id, tx);
+        let (tag, body) = req.encode();
+        let write_res = {
+            let mut w = self.writer.lock();
+            write_frame(&mut *w, tag, req_id, &body)
+        };
+        if let Err(err) = write_res {
+            self.pending.lock().remove(&req_id);
+            self.dead.store(true, Ordering::Relaxed);
+            return Err(err);
+        }
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(reply) => Ok(reply),
+            Err(_) => {
+                self.pending.lock().remove(&req_id);
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "holder request timed out",
+                ))
+            }
+        }
+    }
+}
+
+struct FrontShared {
+    state_dir: PathBuf,
+    out_tx: Sender<(u64, ClientReply)>,
+    holders: Mutex<HashMap<String, Arc<HolderLink>>>,
+    subscribed_mask: AtomicU64,
+    known_sessions: Mutex<HashSet<String>>,
+    stop: AtomicBool,
+}
+
+impl FrontShared {
+    fn send_client(&self, req_id: u64, reply: ClientReply) {
+        let _ = self.out_tx.send((req_id, reply));
+    }
+
+    fn event_enabled(&self, ev: &SessionEvent) -> bool {
+        let mask = self.subscribed_mask.load(Ordering::Relaxed) as u32;
+        (mask & ev.bit()) != 0
+    }
+
+    fn get_or_connect(self: &Arc<Self>, session_query: &str) -> Result<Arc<HolderLink>, String> {
+        // Fast path: exact match already connected and alive.
+        {
+            let map = self.holders.lock();
+            if let Some(link) = map.get(session_query)
+                && !link.dead.load(Ordering::Relaxed)
+            {
+                return Ok(link.clone());
+            }
+        }
+
+        let (session_id, sock_path) = resolve_session_socket(&self.state_dir, session_query)?;
+        {
+            let map = self.holders.lock();
+            if let Some(link) = map.get(&session_id)
+                && !link.dead.load(Ordering::Relaxed)
+            {
+                return Ok(link.clone());
+            }
+        }
+
+        self.connect_socket(&sock_path)
+            .map_err(|e| format!("connect {session_id}: {e}"))
+    }
+
+    fn connect_socket(self: &Arc<Self>, sock_path: &Path) -> io::Result<Arc<HolderLink>> {
+        let (stream, session_id) = holder::connect_holder(sock_path)?;
+        let read_stream = stream.try_clone()?;
+        let link = Arc::new(HolderLink {
+            session_id: session_id.clone(),
+            writer: Mutex::new(BufWriter::new(stream)),
+            next_req: AtomicU64::new(10),
+            pending: Mutex::new(HashMap::new()),
+            dead: AtomicBool::new(false),
+        });
+
+        let subscribe = self.subscribed_mask.load(Ordering::Relaxed) != 0;
+        if subscribe {
+            let _ = link.send_no_wait(HolderRequest::Subscribe { enabled: true });
+        }
+
+        let old = self.holders.lock().insert(session_id.clone(), link.clone());
+        if let Some(prev) = old {
+            prev.dead.store(true, Ordering::Relaxed);
+        }
+
+        let shared = self.clone();
+        let reader_link = link.clone();
+        thread::spawn(move || {
+            let mut r = BufReader::new(read_stream);
+            while let Ok(Some(frame)) = read_frame(&mut r) {
+                let decoded = match HolderReply::decode(frame.tag, &frame.body) {
+                    Ok(Some(msg)) => msg,
+                    Ok(None) => continue,
+                    Err(_) => break,
+                };
+                if frame.req_id != 0 {
+                    if let Some(tx) = reader_link.pending.lock().remove(&frame.req_id) {
+                        let _ = tx.send(decoded);
+                    }
+                    continue;
+                }
+                match decoded {
+                    HolderReply::Output {
+                        offset,
+                        input_ack,
+                        echo_enabled,
+                        data,
+                    } => {
+                        shared.send_client(
+                            0,
+                            ClientReply::Output {
+                                session: reader_link.session_id.clone(),
+                                offset,
+                                input_ack,
+                                echo_enabled,
+                                data,
+                            },
+                        );
+                    }
+                    HolderReply::EchoAck {
+                        input_ack,
+                        echo_enabled,
+                    } => {
+                        shared.send_client(
+                            0,
+                            ClientReply::EchoAck {
+                                session: reader_link.session_id.clone(),
+                                input_ack,
+                                echo_enabled,
+                            },
+                        );
+                    }
+                    HolderReply::Resync {
+                        offset,
+                        snapshot,
+                        echo_enabled,
+                        size,
+                    } => {
+                        shared.send_client(
+                            0,
+                            ClientReply::Resync {
+                                session: reader_link.session_id.clone(),
+                                offset,
+                                snapshot,
+                                echo_enabled,
+                                size,
+                            },
+                        );
+                    }
+                    HolderReply::Event(ev) if shared.event_enabled(&ev) => {
+                        shared.send_client(0, ClientReply::Event(ev));
+                    }
+                    _ => {}
+                }
+            }
+            reader_link.dead.store(true, Ordering::Relaxed);
+            let mut pending = reader_link.pending.lock();
+            pending.clear();
+            let mut map = shared.holders.lock();
+            if map
+                .get(&reader_link.session_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &reader_link))
+            {
+                map.remove(&reader_link.session_id);
+            }
+        });
+
+        Ok(link)
+    }
+
+    fn sync_holders_for_subscribe(self: &Arc<Self>, emit_created: bool) {
+        let Ok(sessions) = list_sessions(&self.state_dir) else {
+            return;
+        };
+        let mut live_ids = HashSet::new();
+        for summary in sessions {
+            live_ids.insert(summary.id.clone());
+            let is_new = self.known_sessions.lock().insert(summary.id.clone());
+            let path = paths::socket_path(&self.state_dir, &summary.id);
+            let need_connect = {
+                let map = self.holders.lock();
+                map.get(&summary.id)
+                    .is_none_or(|l| l.dead.load(Ordering::Relaxed))
+            };
+            if need_connect {
+                let _ = self.connect_socket(&path);
+            } else if let Some(link) = self.holders.lock().get(&summary.id).cloned() {
+                let _ = link.send_no_wait(HolderRequest::Subscribe { enabled: true });
+            }
+            if is_new && emit_created {
+                let ev = SessionEvent::Created(summary);
+                if self.event_enabled(&ev) {
+                    self.send_client(0, ClientReply::Event(ev));
+                }
+            }
+        }
+        self.known_sessions
+            .lock()
+            .retain(|id| live_ids.contains(id));
+    }
+}
+
+/// Serve the client protocol over any bidirectional stream pair.
+pub fn serve_stream<R: Read, W: Write + Send + 'static>(
+    state_dir: PathBuf,
+    reader: R,
+    writer: W,
+) -> io::Result<()> {
+    let _ = paths::ensure_state_dirs(&state_dir);
+    let (out_tx, out_rx) = mpsc::channel::<(u64, ClientReply)>();
+
+    let writer_handle = thread::spawn(move || {
+        let mut w = BufWriter::new(writer);
+        while let Ok((req_id, reply)) = out_rx.recv() {
+            let (tag, body) = reply.encode();
+            if write_frame(&mut w, tag, req_id, &body).is_err() {
+                break;
+            }
+        }
+    });
+
+    let shared = Arc::new(FrontShared {
+        state_dir,
+        out_tx,
+        holders: Mutex::new(HashMap::new()),
+        subscribed_mask: AtomicU64::new(0),
+        known_sessions: Mutex::new(HashSet::new()),
+        stop: AtomicBool::new(false),
+    });
+
+    let watcher_shared = shared.clone();
+    let watcher_handle = thread::spawn(move || {
+        while !watcher_shared.stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(100));
+            if watcher_shared.subscribed_mask.load(Ordering::Relaxed) != 0 {
+                watcher_shared.sync_holders_for_subscribe(true);
+            }
+        }
+    });
+
+    let mut r = BufReader::new(reader);
+    while let Ok(Some(frame)) = read_frame(&mut r) {
+        let req = match ClientRequest::decode(frame.tag, &frame.body) {
+            Ok(Some(req)) => req,
+            Ok(None) => {
+                shared.send_client(frame.req_id, ClientReply::Failed(UNKNOWN_REQUEST.into()));
+                continue;
+            }
+            Err(err) => {
+                shared.send_client(frame.req_id, ClientReply::Failed(err.to_string()));
+                continue;
+            }
+        };
+        handle_client_request(&shared, frame.req_id, req);
+    }
+
+    shared.stop.store(true, Ordering::Relaxed);
+    drop(shared);
+    let _ = watcher_handle.join();
+    let _ = writer_handle.join();
+    Ok(())
+}
+
+fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequest) {
+    match req {
+        ClientRequest::Hello { major, .. } => {
+            if major != PROTOCOL_MAJOR {
+                shared.send_client(
+                    req_id,
+                    ClientReply::Failed(format!(
+                        "protocol major mismatch: client {major}, front {PROTOCOL_MAJOR}"
+                    )),
+                );
+                return;
+            }
+            shared.send_client(
+                req_id,
+                ClientReply::Hello {
+                    major: PROTOCOL_MAJOR,
+                    minor: PROTOCOL_MINOR,
+                },
+            );
+        }
+        ClientRequest::Spawn {
+            name,
+            command,
+            cwd,
+            env,
+            size,
+            tags,
+        } => {
+            match holder::spawn_holder_process(
+                &shared.state_dir,
+                name.as_deref(),
+                &command,
+                cwd.as_deref(),
+                &env,
+                size,
+                &tags,
+            ) {
+                Ok(id) => {
+                    let path = paths::socket_path(&shared.state_dir, &id);
+                    let summary = holder::query_holder_info(&path);
+                    if let Ok(summary) = summary {
+                        shared.known_sessions.lock().insert(summary.id.clone());
+                        if shared.subscribed_mask.load(Ordering::Relaxed) != 0 {
+                            let _ = shared.connect_socket(&path);
+                            let ev = SessionEvent::Created(summary.clone());
+                            if shared.event_enabled(&ev) {
+                                shared.send_client(0, ClientReply::Event(ev));
+                            }
+                        }
+                        shared.send_client(req_id, ClientReply::Spawned(summary));
+                    } else {
+                        shared.send_client(
+                            req_id,
+                            ClientReply::Failed("spawned holder did not answer info".into()),
+                        );
+                    }
+                }
+                Err(err) => shared.send_client(req_id, ClientReply::Failed(err.to_string())),
+            }
+        }
+        ClientRequest::Sessions => match list_sessions(&shared.state_dir) {
+            Ok(sessions) => shared.send_client(req_id, ClientReply::Sessions(sessions)),
+            Err(err) => shared.send_client(req_id, ClientReply::Failed(err.to_string())),
+        },
+        ClientRequest::Attach {
+            session,
+            role,
+            from_offset,
+            force_writer,
+            want_snapshot,
+        } => match shared.get_or_connect(&session) {
+            Ok(link) => match link.call(HolderRequest::Attach {
+                role,
+                from_offset,
+                force_writer,
+                want_snapshot,
+            }) {
+                Ok(HolderReply::Attached {
+                    role,
+                    offset,
+                    snapshot,
+                    replay,
+                    echo_enabled,
+                    size,
+                    last_input_ack,
+                }) => shared.send_client(
+                    req_id,
+                    ClientReply::Attached {
+                        session: link.session_id.clone(),
+                        role,
+                        offset,
+                        snapshot,
+                        replay,
+                        echo_enabled,
+                        size,
+                        last_input_ack,
+                    },
+                ),
+                Ok(HolderReply::Failed(msg)) => {
+                    shared.send_client(req_id, ClientReply::Failed(msg))
+                }
+                Ok(_) => shared.send_client(
+                    req_id,
+                    ClientReply::Failed("unexpected attach reply".into()),
+                ),
+                Err(err) => shared.send_client(req_id, ClientReply::Failed(err.to_string())),
+            },
+            Err(msg) => shared.send_client(req_id, ClientReply::Failed(msg)),
+        },
+        ClientRequest::Detach { session } => match shared.get_or_connect(&session) {
+            Ok(link) => match link.call(HolderRequest::Detach) {
+                Ok(HolderReply::Ok) => shared.send_client(req_id, ClientReply::Ok),
+                Ok(HolderReply::Failed(msg)) => {
+                    shared.send_client(req_id, ClientReply::Failed(msg))
+                }
+                Ok(_) => shared.send_client(req_id, ClientReply::Ok),
+                Err(err) => shared.send_client(req_id, ClientReply::Failed(err.to_string())),
+            },
+            Err(msg) => shared.send_client(req_id, ClientReply::Failed(msg)),
+        },
+        ClientRequest::Input { session, seq, data } => match shared.get_or_connect(&session) {
+            Ok(link) => {
+                if req_id == 0 {
+                    let _ = link.send_no_wait(HolderRequest::Input { seq, data });
+                } else {
+                    match link.call(HolderRequest::Input { seq, data }) {
+                        Ok(HolderReply::Ok) => shared.send_client(req_id, ClientReply::Ok),
+                        Ok(HolderReply::Failed(msg)) => {
+                            shared.send_client(req_id, ClientReply::Failed(msg))
+                        }
+                        Ok(_) => shared.send_client(req_id, ClientReply::Ok),
+                        Err(err) => {
+                            shared.send_client(req_id, ClientReply::Failed(err.to_string()))
+                        }
+                    }
+                }
+            }
+            Err(msg) => {
+                if req_id != 0 {
+                    shared.send_client(req_id, ClientReply::Failed(msg));
+                }
+            }
+        },
+        ClientRequest::Resize { session, seq, size } => match shared.get_or_connect(&session) {
+            Ok(link) => {
+                if req_id == 0 {
+                    let _ = link.send_no_wait(HolderRequest::Resize { seq, size });
+                } else {
+                    match link.call(HolderRequest::Resize { seq, size }) {
+                        Ok(HolderReply::Ok) => shared.send_client(req_id, ClientReply::Ok),
+                        Ok(HolderReply::Failed(msg)) => {
+                            shared.send_client(req_id, ClientReply::Failed(msg))
+                        }
+                        Ok(_) => shared.send_client(req_id, ClientReply::Ok),
+                        Err(err) => {
+                            shared.send_client(req_id, ClientReply::Failed(err.to_string()))
+                        }
+                    }
+                }
+            }
+            Err(msg) => {
+                if req_id != 0 {
+                    shared.send_client(req_id, ClientReply::Failed(msg));
+                }
+            }
+        },
+        ClientRequest::Ack { session, offset } => {
+            if let Ok(link) = shared.get_or_connect(&session) {
+                let _ = link.send_no_wait(HolderRequest::Ack { offset });
+            }
+            if req_id != 0 {
+                shared.send_client(req_id, ClientReply::Ok);
+            }
+        }
+        ClientRequest::Subscribe { events } => {
+            let masked = events & EVENT_ALL;
+            shared
+                .subscribed_mask
+                .store(u64::from(masked), Ordering::Relaxed);
+            if masked != 0 {
+                shared.sync_holders_for_subscribe(false);
+            } else {
+                let links: Vec<_> = shared.holders.lock().values().cloned().collect();
+                for link in links {
+                    let _ = link.send_no_wait(HolderRequest::Subscribe { enabled: false });
+                }
+            }
+            shared.send_client(req_id, ClientReply::Ok);
+        }
+        ClientRequest::Report { session, report } => match shared.get_or_connect(&session) {
+            Ok(link) => match link.call(HolderRequest::Report { report }) {
+                Ok(HolderReply::Ok) => shared.send_client(req_id, ClientReply::Ok),
+                Ok(HolderReply::Failed(msg)) => {
+                    shared.send_client(req_id, ClientReply::Failed(msg))
+                }
+                Ok(_) => shared.send_client(req_id, ClientReply::Ok),
+                Err(err) => shared.send_client(req_id, ClientReply::Failed(err.to_string())),
+            },
+            Err(msg) => shared.send_client(req_id, ClientReply::Failed(msg)),
+        },
+        ClientRequest::History { session, vt } => match shared.get_or_connect(&session) {
+            Ok(link) => match link.call(HolderRequest::History { vt }) {
+                Ok(HolderReply::History(data)) => shared.send_client(
+                    req_id,
+                    ClientReply::History {
+                        session: link.session_id.clone(),
+                        data,
+                    },
+                ),
+                Ok(HolderReply::Failed(msg)) => {
+                    shared.send_client(req_id, ClientReply::Failed(msg))
+                }
+                Ok(_) => shared.send_client(
+                    req_id,
+                    ClientReply::Failed("unexpected history reply".into()),
+                ),
+                Err(err) => shared.send_client(req_id, ClientReply::Failed(err.to_string())),
+            },
+            Err(msg) => shared.send_client(req_id, ClientReply::Failed(msg)),
+        },
+        ClientRequest::Kill { session, signal } => match shared.get_or_connect(&session) {
+            Ok(link) => match link.call(HolderRequest::Kill { signal }) {
+                Ok(HolderReply::Ok) => shared.send_client(req_id, ClientReply::Ok),
+                Ok(HolderReply::Failed(msg)) => {
+                    shared.send_client(req_id, ClientReply::Failed(msg))
+                }
+                Ok(_) => shared.send_client(req_id, ClientReply::Ok),
+                Err(err) => shared.send_client(req_id, ClientReply::Failed(err.to_string())),
+            },
+            Err(msg) => shared.send_client(req_id, ClientReply::Failed(msg)),
+        },
+        ClientRequest::Forget { session } => match shared.get_or_connect(&session) {
+            Ok(link) => match link.call(HolderRequest::Forget) {
+                Ok(HolderReply::Ok) => shared.send_client(req_id, ClientReply::Ok),
+                Ok(HolderReply::Failed(msg)) => {
+                    shared.send_client(req_id, ClientReply::Failed(msg))
+                }
+                Ok(_) => shared.send_client(req_id, ClientReply::Ok),
+                Err(err) => shared.send_client(req_id, ClientReply::Failed(err.to_string())),
+            },
+            Err(msg) => shared.send_client(req_id, ClientReply::Failed(msg)),
+        },
+    }
+}
+
+/// Convenience helper for one-shot holder RPC calls from the CLI.
+pub fn call_holder(path: &Path, req: HolderRequest) -> io::Result<HolderReply> {
+    let (stream, _) = holder::connect_holder(path)?;
+    let mut w = BufWriter::new(stream.try_clone()?);
+    let (tag, body) = req.encode();
+    write_frame(&mut w, tag, 2, &body)?;
+    let mut r = BufReader::new(stream);
+    loop {
+        let frame = read_frame(&mut r)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "holder closed"))?;
+        if frame.req_id != 2 {
+            continue;
+        }
+        return HolderReply::decode(frame.tag, &frame.body)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unknown holder reply"));
+    }
+}
+
+/// Simple synchronous wrapper around a connected `ClientRequest` stream (for tests/clients).
+pub struct FrontClient {
+    writer: StdMutex<BufWriter<Box<dyn Write + Send>>>,
+    reader: StdMutex<BufReader<Box<dyn Read + Send>>>,
+    next_id: AtomicU64,
+}
+
+impl FrontClient {
+    pub fn new(reader: Box<dyn Read + Send>, writer: Box<dyn Write + Send>) -> Self {
+        Self {
+            writer: StdMutex::new(BufWriter::new(writer)),
+            reader: StdMutex::new(BufReader::new(reader)),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    pub fn send(&self, req: ClientRequest) -> io::Result<u64> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tag, body) = req.encode();
+        write_frame(&mut *self.writer.lock().unwrap(), tag, id, &body)?;
+        Ok(id)
+    }
+
+    pub fn recv(&self) -> io::Result<Option<(u64, ClientReply)>> {
+        let mut r = self.reader.lock().unwrap();
+        loop {
+            let Some(frame) = read_frame(&mut *r)? else {
+                return Ok(None);
+            };
+            if let Some(reply) = ClientReply::decode(frame.tag, &frame.body)? {
+                return Ok(Some((frame.req_id, reply)));
+            }
+        }
+    }
+
+    pub fn call(&self, req: ClientRequest) -> io::Result<ClientReply> {
+        let id = self.send(req)?;
+        loop {
+            let Some((rid, reply)) = self.recv()? else {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "front closed connection",
+                ));
+            };
+            if rid == id {
+                return Ok(reply);
+            }
+        }
+    }
+}
