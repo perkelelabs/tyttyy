@@ -33,7 +33,7 @@ Holder sockets live under `<state_dir>/sessions/<id>.sock`.
 - `pyttyd spawn [--name NAME] [--cwd DIR] [--tag K=V]... [--rows N] [--cols N] [--attach|-a] [-- COMMAND [ARGS...]]`
 - `pyttyd serve`
 - `pyttyd list [--json]`
-- `pyttyd attach <id-or-name> [--viewer|--readonly] [--force-writer] [--detach-key ctrl-\|ctrl-]|none]`
+- `pyttyd attach <id-or-name> [--viewer|--readonly] [--detach-key ctrl-\|ctrl-]|none]` (multi-write by default)
 - `pyttyd kill [--signal SIG] [--forget] <id-or-name>`
 - `pyttyd forget <id-or-name>`
 - `pyttyd send <id-or-name> [--enter] <text...>`

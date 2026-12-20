@@ -18,7 +18,7 @@ use parking_lot::{Condvar, Mutex};
 use crate::paths;
 use crate::proto::{
     ExitStatus, HolderReply, HolderRequest, PROTOCOL_MAJOR, PROTOCOL_MINOR, PtySize, SessionEvent,
-    SessionSummary, UNKNOWN_REQUEST, read_frame, write_frame,
+    SessionLifecycle, SessionSummary, UNKNOWN_REQUEST, read_frame, write_frame,
 };
 use crate::pty::{self, SpawnedPty};
 use crate::ring::OutputRing;
@@ -184,7 +184,7 @@ impl HolderShared {
             tags: self.tags.clone(),
             created_unix_ms: self.created_unix_ms,
             state: inner.sm.lifecycle(),
-            has_writer: attached.writer.is_some(),
+            has_writer: !attached.writers.is_empty(),
             viewer_count: attached.viewers.len() as u32,
             status: inner.vt.status().cloned(),
             offset: inner.ring.end_offset(),
@@ -514,13 +514,15 @@ fn pty_reader_loop(shared: Arc<HolderShared>, wake_rx: OwnedFd) {
 fn record_exit(shared: &HolderShared, status: ExitStatus) {
     let mut inner = shared.inner.lock();
     if inner.sm.mark_exited(status, Instant::now()) {
-        shared.broadcast_event(
-            &inner,
-            SessionEvent::Exited {
-                session: shared.id.clone(),
-                status,
-            },
-        );
+        let ev = SessionEvent::Exited {
+            session: shared.id.clone(),
+            status,
+        };
+        for client in inner.clients.values() {
+            if client.is_subscribed() || client.is_attached() {
+                client.push_event(ev.clone());
+            }
+        }
     }
 }
 
@@ -686,7 +688,7 @@ fn handle_holder_request(
             want_snapshot,
             client_key,
         } => {
-            let (reply, event) = {
+            let (reply, event, already_exited) = {
                 let mut inner = shared.inner.lock();
                 let (effective, _demoted, changed) = inner.sm.attach(
                     client_id,
@@ -710,7 +712,7 @@ fn handle_holder_request(
                 let attached = inner.sm.attached();
                 let event = changed.then(|| SessionEvent::AttachedChanged {
                     session: shared.id.clone(),
-                    has_writer: attached.writer.is_some(),
+                    has_writer: !attached.writers.is_empty(),
                     viewer_count: attached.viewers.len() as u32,
                 });
                 let reply = HolderReply::Attached {
@@ -722,10 +724,20 @@ fn handle_holder_request(
                     size: inner.size,
                     last_input_ack: inner.sm.last_input_ack(),
                 };
-                (reply, event)
+                let already_exited = match inner.sm.lifecycle() {
+                    SessionLifecycle::Exited(status) => Some(status),
+                    SessionLifecycle::Running => None,
+                };
+                (reply, event, already_exited)
             };
             handle.set_attached(true);
             handle.push_reply(req_id, reply);
+            if let Some(status) = already_exited {
+                handle.push_event(SessionEvent::Exited {
+                    session: shared.id.clone(),
+                    status,
+                });
+            }
             if let Some(ev) = event {
                 let inner = shared.inner.lock();
                 shared.broadcast_event(&inner, ev);
@@ -740,7 +752,7 @@ fn handle_holder_request(
                     let attached = inner.sm.attached();
                     SessionEvent::AttachedChanged {
                         session: shared.id.clone(),
-                        has_writer: attached.writer.is_some(),
+                        has_writer: !attached.writers.is_empty(),
                         viewer_count: attached.viewers.len() as u32,
                     }
                 })
@@ -885,7 +897,7 @@ fn cleanup_client(shared: &HolderShared, client_id: u64, handle: &Arc<ClientHand
             let attached = inner.sm.attached();
             SessionEvent::AttachedChanged {
                 session: shared.id.clone(),
-                has_writer: attached.writer.is_some(),
+                has_writer: !attached.writers.is_empty(),
                 viewer_count: attached.viewers.len() as u32,
             }
         })

@@ -33,14 +33,14 @@ pub struct ClientState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttachedSnapshot {
-    pub writer: Option<u64>,
+    pub writers: Vec<u64>,
     pub viewers: Vec<u64>,
 }
 
 #[derive(Debug)]
 pub struct SessionStateMachine {
     lifecycle: SessionLifecycle,
-    writer: Option<u64>,
+    writers: BTreeSet<u64>,
     viewers: BTreeSet<u64>,
     clients: BTreeMap<u64, ClientState>,
     last_seq_by_key: BTreeMap<String, u64>,
@@ -62,7 +62,7 @@ impl SessionStateMachine {
     pub fn new() -> Self {
         Self {
             lifecycle: SessionLifecycle::Running,
-            writer: None,
+            writers: BTreeSet::new(),
             viewers: BTreeSet::new(),
             clients: BTreeMap::new(),
             last_seq_by_key: BTreeMap::new(),
@@ -83,8 +83,8 @@ impl SessionStateMachine {
         matches!(self.lifecycle, SessionLifecycle::Running)
     }
 
-    pub fn writer(&self) -> Option<u64> {
-        self.writer
+    pub fn writers(&self) -> Vec<u64> {
+        self.writers.iter().copied().collect()
     }
 
     pub fn viewers(&self) -> Vec<u64> {
@@ -93,13 +93,13 @@ impl SessionStateMachine {
 
     pub fn attached(&self) -> AttachedSnapshot {
         AttachedSnapshot {
-            writer: self.writer,
+            writers: self.writers(),
             viewers: self.viewers(),
         }
     }
 
     pub fn has_writer(&self) -> bool {
-        self.writer.is_some()
+        !self.writers.is_empty()
     }
 
     pub fn has_clients(&self) -> bool {
@@ -124,55 +124,38 @@ impl SessionStateMachine {
 
     /// Attach or update a client's role. Returns `(effective_role, demoted_writer, changed)`.
     ///
-    /// - Requesting `Role::Writer` when no writer exists promotes this client to writer.
-    /// - Requesting `Role::Writer` when another writer exists either demotes the existing
-    ///   writer (if `force_writer` is true) or attaches this client as a viewer instead.
+    /// Multi-write is the default: any number of clients may attach as `Role::Writer`
+    /// simultaneously without demoting existing writers. Only clients that explicitly
+    /// request `Role::Viewer` are read-only.
     pub fn attach(
         &mut self,
         client_id: u64,
         requested: Role,
         from_offset: u64,
-        force_writer: bool,
+        _force_writer: bool,
         client_key: Option<String>,
     ) -> (Role, Option<u64>, bool) {
-        let mut demoted = None;
         let mut changed = false;
+        let prev_role = self.clients.get(&client_id).map(|c| c.role);
 
-        // Clear any previous membership for this client before assigning the new role.
-        if self.writer == Some(client_id) {
-            self.writer = None;
-            changed = true;
-        }
-        if self.viewers.remove(&client_id) {
-            changed = true;
-        }
-
-        let effective = match requested {
-            Role::Writer => match self.writer {
-                None => {
-                    self.writer = Some(client_id);
-                    Role::Writer
-                }
-                Some(prev) if force_writer => {
-                    self.writer = Some(client_id);
-                    self.viewers.insert(prev);
-                    if let Some(prev_state) = self.clients.get_mut(&prev) {
-                        prev_state.role = Role::Viewer;
-                    }
-                    demoted = Some(prev);
+        match requested {
+            Role::Writer => {
+                if self.viewers.remove(&client_id) {
                     changed = true;
-                    Role::Writer
                 }
-                Some(_) => {
-                    self.viewers.insert(client_id);
-                    Role::Viewer
+                if self.writers.insert(client_id) {
+                    changed = true;
                 }
-            },
-            Role::Viewer => {
-                self.viewers.insert(client_id);
-                Role::Viewer
             }
-        };
+            Role::Viewer => {
+                if self.writers.remove(&client_id) {
+                    changed = true;
+                }
+                if self.viewers.insert(client_id) {
+                    changed = true;
+                }
+            }
+        }
 
         let client_key = client_key.filter(|k| !k.is_empty());
         let prev_seq = client_key
@@ -181,42 +164,31 @@ impl SessionStateMachine {
             .or_else(|| self.clients.get(&client_id).map(|s| s.last_input_seq))
             .unwrap_or(0);
         let entry = ClientState {
-            role: effective,
+            role: requested,
             ack_offset: from_offset,
             last_input_seq: prev_seq,
             client_key,
             needs_resync: false,
         };
-        if self.clients.insert(client_id, entry).is_none() {
-            changed = true;
-        }
-        if let Some(w) = self.writer
-            && w == client_id
-            && demoted.is_none()
-        {
+        if self.clients.insert(client_id, entry).is_none() || prev_role != Some(requested) {
             changed = true;
         }
 
-        (effective, demoted, changed)
+        (requested, None, changed)
     }
 
     /// Detach a client. Returns `true` if attachment state changed.
     pub fn detach(&mut self, client_id: u64) -> bool {
         let removed_client = self.clients.remove(&client_id).is_some();
-        let removed_writer = if self.writer == Some(client_id) {
-            self.writer = None;
-            true
-        } else {
-            false
-        };
+        let removed_writer = self.writers.remove(&client_id);
         let removed_viewer = self.viewers.remove(&client_id);
         removed_client || removed_writer || removed_viewer
     }
 
     /// Validate and deduplicate an input/resize sequence number from `client_id`.
-    /// `seq == 0` is treated as unsequenced (always accepted for the writer).
+    /// `seq == 0` is treated as unsequenced (always accepted for writers).
     pub fn accept_input(&mut self, client_id: u64, seq: u64) -> InputDecision {
-        if self.writer != Some(client_id) {
+        if !self.writers.contains(&client_id) {
             return InputDecision::NotWriter;
         }
         let Some(state) = self.clients.get_mut(&client_id) else {
@@ -359,28 +331,32 @@ mod tests {
     use crate::osc::ProgramState;
 
     #[test]
-    fn multi_attach_and_writer_takeover() {
+    fn multi_attach_allows_multiple_writers() {
         let mut sm = SessionStateMachine::new();
         let (r1, d1, c1) = sm.attach(1, Role::Writer, 0, false, None);
         assert_eq!((r1, d1, c1), (Role::Writer, None, true));
 
-        // Second writer without force becomes viewer.
+        // Second writer joins as a writer without demoting the first.
         let (r2, d2, c2) = sm.attach(2, Role::Writer, 0, false, None);
-        assert_eq!((r2, d2, c2), (Role::Viewer, None, true));
-        assert_eq!(sm.writer(), Some(1));
-        assert_eq!(sm.viewers(), vec![2]);
+        assert_eq!((r2, d2, c2), (Role::Writer, None, true));
+        assert_eq!(sm.writers(), vec![1, 2]);
+        assert!(sm.viewers().is_empty());
 
-        // Third client asks for writer with force_writer: demotes 1 to viewer.
-        let (r3, d3, c3) = sm.attach(3, Role::Writer, 0, true, None);
-        assert_eq!((r3, d3, c3), (Role::Writer, Some(1), true));
-        assert_eq!(sm.writer(), Some(3));
-        assert_eq!(sm.viewers(), vec![1, 2]);
-        assert_eq!(sm.client(1).unwrap().role, Role::Viewer);
+        // Explicit viewer is read-only.
+        let (r3, d3, c3) = sm.attach(3, Role::Viewer, 0, false, None);
+        assert_eq!((r3, d3, c3), (Role::Viewer, None, true));
+        assert_eq!(sm.writers(), vec![1, 2]);
+        assert_eq!(sm.viewers(), vec![3]);
 
-        // Detach writer leaves no writer.
-        assert!(sm.detach(3));
-        assert_eq!(sm.writer(), None);
-        assert_eq!(sm.viewers(), vec![1, 2]);
+        // Both writers can write; viewer cannot.
+        assert_eq!(sm.accept_input(1, 1), InputDecision::Accept);
+        assert_eq!(sm.accept_input(2, 1), InputDecision::Accept);
+        assert_eq!(sm.accept_input(3, 1), InputDecision::NotWriter);
+
+        // Detaching one writer leaves the other writer active.
+        assert!(sm.detach(1));
+        assert_eq!(sm.writers(), vec![2]);
+        assert!(sm.has_writer());
     }
 
     #[test]

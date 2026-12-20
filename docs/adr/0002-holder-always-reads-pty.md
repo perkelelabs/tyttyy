@@ -17,7 +17,8 @@ front or directly from the holder socket). There is no `SCM_RIGHTS` handoff.
 ## Consequences
 
 - Local and remote connections use the exact same code path.
-- Multi-attach (one writer and multiple viewers across machines) works naturally.
+- Multi-attach (multi-write by default, plus optional read-only viewers across machines)
+  works naturally.
 - Every byte crosses a Unix socket copy between holder and client. Throughput and echo
   latency must be measured and kept low.
 - Slow clients must never stall PTY reads; the holder marks lagging clients for resync

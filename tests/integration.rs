@@ -350,41 +350,10 @@ fn multi_attach_viewer_rejection_and_writer_takeover() {
         .client
         .call(ClientRequest::Attach {
             session: id.clone(),
-            role: Role::Viewer,
+            role: Role::Writer,
             from_offset: 0,
             force_writer: false,
             want_snapshot: true,
-            client_key: String::new(),
-        })
-        .unwrap()
-    {
-        ClientReply::Attached { role, .. } => assert_eq!(role, Role::Viewer),
-        other => panic!("unexpected: {other:?}"),
-    }
-
-    // Viewer cannot write.
-    match srv2
-        .client
-        .call(ClientRequest::Input {
-            session: id.clone(),
-            seq: 1,
-            data: b"blocked\n".to_vec(),
-        })
-        .unwrap()
-    {
-        ClientReply::Failed(_) => {}
-        other => panic!("expected Failed for viewer input, got {other:?}"),
-    }
-
-    // Viewer takes over as writer.
-    match srv2
-        .client
-        .call(ClientRequest::Attach {
-            session: id.clone(),
-            role: Role::Writer,
-            from_offset: 0,
-            force_writer: true,
-            want_snapshot: false,
             client_key: String::new(),
         })
         .unwrap()
@@ -393,32 +362,69 @@ fn multi_attach_viewer_rejection_and_writer_takeover() {
         other => panic!("unexpected: {other:?}"),
     }
 
-    // Old writer is now demoted and its input must be rejected.
-    match srv1
-        .client
-        .call(ClientRequest::Input {
-            session: id.clone(),
-            seq: 2,
-            data: b"demoted\n".to_vec(),
-        })
-        .unwrap()
-    {
-        ClientReply::Failed(_) => {}
-        other => panic!("expected Failed for demoted writer, got {other:?}"),
-    }
-
-    // New writer can write and output appears in history.
+    // Both attached writers can write simultaneously without demoting each other.
+    assert!(matches!(
+        srv1.client
+            .call(ClientRequest::Input {
+                session: id.clone(),
+                seq: 1,
+                data: b"WRITER1_OK\r".to_vec(),
+            })
+            .unwrap(),
+        ClientReply::Ok
+    ));
     assert!(matches!(
         srv2.client
             .call(ClientRequest::Input {
                 session: id.clone(),
                 seq: 1,
-                data: b"TAKEOVER_OK\r".to_vec(),
+                data: b"WRITER2_OK\r".to_vec(),
             })
             .unwrap(),
         ClientReply::Ok
     ));
-    wait_for_history(&srv1.client, &id, "TAKEOVER_OK", Duration::from_secs(5));
+    wait_for_history(&srv1.client, &id, "WRITER1_OK", Duration::from_secs(5));
+    wait_for_history(&srv1.client, &id, "WRITER2_OK", Duration::from_secs(5));
+
+    // Explicit viewer is read-only and cannot write, without affecting srv1.
+    match srv2
+        .client
+        .call(ClientRequest::Attach {
+            session: id.clone(),
+            role: Role::Viewer,
+            from_offset: 0,
+            force_writer: false,
+            want_snapshot: false,
+            client_key: String::new(),
+        })
+        .unwrap()
+    {
+        ClientReply::Attached { role, .. } => assert_eq!(role, Role::Viewer),
+        other => panic!("unexpected: {other:?}"),
+    }
+    match srv2
+        .client
+        .call(ClientRequest::Input {
+            session: id.clone(),
+            seq: 2,
+            data: b"blocked\n".to_vec(),
+        })
+        .unwrap()
+    {
+        ClientReply::Failed(_) => {}
+        other => panic!("expected Failed for viewer input, got {other:?}"),
+    }
+    assert!(matches!(
+        srv1.client
+            .call(ClientRequest::Input {
+                session: id.clone(),
+                seq: 2,
+                data: b"STILL_WRITER_OK\r".to_vec(),
+            })
+            .unwrap(),
+        ClientReply::Ok
+    ));
+    wait_for_history(&srv1.client, &id, "STILL_WRITER_OK", Duration::from_secs(5));
 }
 
 #[test]
@@ -1030,6 +1036,73 @@ fn interactive_attach_over_real_pty() {
     let info = holder::query_holder_info(&pyttyd::paths::socket_path(&dir.path, &id)).unwrap();
     assert!(matches!(info.state, SessionLifecycle::Running));
     assert!(!info.has_writer);
+}
+
+#[test]
+fn interactive_attach_exits_when_child_exits() {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+
+    let dir = TestDir::new("attx");
+    let id_out = Command::new(bin_path())
+        .env("PYTTYD_STATE_DIR", &dir.path)
+        .args(["spawn", "--name", "ctrld", "--", "/bin/sh", "-c", "cat"])
+        .output()
+        .unwrap();
+    assert!(id_out.status.success());
+    let id = String::from_utf8_lossy(&id_out.stdout).trim().to_owned();
+
+    let master = rustix::pty::openpt(
+        rustix::pty::OpenptFlags::RDWR
+            | rustix::pty::OpenptFlags::NOCTTY
+            | rustix::pty::OpenptFlags::CLOEXEC,
+    )
+    .unwrap();
+    rustix::pty::grantpt(&master).unwrap();
+    rustix::pty::unlockpt(&master).unwrap();
+    let slave_path = rustix::pty::ptsname(&master, Vec::new()).unwrap();
+    let slave_in = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(slave_path.to_str().unwrap())
+        .unwrap();
+    let slave_out = slave_in.try_clone().unwrap();
+    let slave_err = slave_in.try_clone().unwrap();
+
+    let mut child = Command::new(bin_path())
+        .env("PYTTYD_STATE_DIR", &dir.path)
+        .args(["attach", "ctrld"])
+        .stdin(Stdio::from(slave_in))
+        .stdout(Stdio::from(slave_out))
+        .stderr(Stdio::from(slave_err))
+        .spawn()
+        .unwrap();
+
+    let master_fd = master.as_raw_fd();
+    let mut master_file = unsafe { std::fs::File::from_raw_fd(master_fd) };
+    std::mem::forget(master);
+    pyttyd::pty::set_nonblocking(&master_file).unwrap();
+
+    thread::sleep(Duration::from_millis(150));
+    // Send Ctrl+D (EOF) so `cat` exits.
+    master_file.write_all(&[0x04]).unwrap();
+    master_file.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            assert!(st.success(), "pyttyd attach exited non-zero: {st}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pyttyd attach did not exit after child exited on Ctrl+D"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let info = holder::query_holder_info(&pyttyd::paths::socket_path(&dir.path, &id)).unwrap();
+    assert!(matches!(info.state, SessionLifecycle::Exited(_)));
 }
 
 #[test]

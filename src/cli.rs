@@ -352,7 +352,7 @@ fn attach_session(
     let writer = Arc::new(Mutex::new(BufWriter::new(stream)));
     let next_seq = Arc::new(AtomicU64::new(1));
 
-    // Request attach with snapshot.
+    // Request attach with snapshot, and subscribe so we always receive Exited even on older holders.
     {
         let (tag, body) = HolderRequest::Attach {
             role,
@@ -363,6 +363,8 @@ fn attach_session(
         }
         .encode();
         write_frame(&mut *writer.lock(), tag, 2, &body).map_err(|e| e.to_string())?;
+        let (tag, body) = HolderRequest::Subscribe { enabled: true }.encode();
+        let _ = write_frame(&mut *writer.lock(), tag, 0, &body);
     }
 
     let mut r = BufReader::new(read_stream);
@@ -509,6 +511,10 @@ fn attach_session(
     let (tag, body) = HolderRequest::Detach.encode();
     let _ = write_frame(&mut *writer.lock(), tag, 0, &body);
     let _ = reader_thread.join();
+    if io::IsTerminal::is_terminal(&io::stdout()) {
+        let _ = io::stdout().write_all(b"\x1b[?25h");
+        let _ = io::stdout().flush();
+    }
     Ok(())
 }
 
@@ -805,6 +811,8 @@ fn cmd_tail(args: Vec<String>) -> Result<(), String> {
     }
 
     let (tag, body) = HolderRequest::Ack { offset }.encode();
+    let _ = write_frame(&mut w, tag, 0, &body);
+    let (tag, body) = HolderRequest::Subscribe { enabled: true }.encode();
     let _ = write_frame(&mut w, tag, 0, &body);
 
     while let Ok(Some(frame)) = read_frame(&mut r) {

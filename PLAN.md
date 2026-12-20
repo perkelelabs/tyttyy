@@ -36,8 +36,8 @@ These are settled. Each one that is hard to reverse needs an ADR (see "ADRs to w
    screen as escape sequences, then the state that the screen does not carry (title,
    directory, colours, modes, keyboard flags, last status report). Any terminal reads it,
    and the engine versions of holder and client may differ.
-8. **Multi attach.** A session has one writer and any number of viewers, from the same or
-   other machines.
+8. **Multi attach.** Multi-write by default: any number of writers may attach from the
+   same or other machines simultaneously, with optional read-only viewers.
 9. **Layout belongs to the client.** pyttyd knows sessions only. Spaces, tabs, panes and
    their order are state of each client and are not shared. Each client chooses the
    sessions that it attaches to.
