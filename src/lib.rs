@@ -8,6 +8,7 @@ pub mod osc;
 pub mod paths;
 pub mod proto;
 pub mod pty;
+pub mod remote_cli;
 pub mod ring;
 pub mod scope;
 pub mod state;

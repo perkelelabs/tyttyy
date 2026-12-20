@@ -30,6 +30,14 @@ Holder sockets live under `<state_dir>/sessions/<id>.sock`.
 
 ## CLI verbs
 
+Syntax: `pyttyd [HOST] <command> [args...]` (omitting `HOST` or passing `localhost` targets
+the local machine; remote hosts default to encrypted ChaCha20-Poly1305 UDP with automatic
+SSH stdio fallback).
+
+- `pyttyd localhost list`
+- `pyttyd user@server spawn --name dev --attach`
+- `pyttyd user@server list`
+- `pyttyd user@server attach dev` (or `pyttyd attach user@server/dev`)
 - `pyttyd spawn [--name NAME] [--cwd DIR] [--tag K=V]... [--rows N] [--cols N] [--attach|-a] [-- COMMAND [ARGS...]]`
 - `pyttyd serve`
 - `pyttyd list [--json]`

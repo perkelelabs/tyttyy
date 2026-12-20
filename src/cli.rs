@@ -16,9 +16,10 @@ use crate::holder::{self, HolderConfig};
 use crate::osc::{BlockedKind, ProgramState, ProgramStatusReport};
 use crate::paths;
 use crate::proto::{
-    HolderReply, HolderRequest, PtySize, Role, SessionEvent, SessionLifecycle, SessionSummary,
-    read_frame, write_frame,
+    ClientReply, ClientRequest, EVENT_ALL, HolderReply, HolderRequest, PtySize, Role, SessionEvent,
+    SessionLifecycle, SessionSummary, read_frame, write_frame,
 };
+use crate::remote_cli::RemoteFront;
 
 static SIGWINCH_FLAG: AtomicBool = AtomicBool::new(false);
 
@@ -26,26 +27,150 @@ extern "C" fn handle_sigwinch(_: libc::c_int) {
     SIGWINCH_FLAG.store(true, Ordering::Relaxed);
 }
 
-pub fn run(args: Vec<String>) -> Result<(), String> {
-    let mut iter = args.into_iter();
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedInvocation {
+    host: Option<String>,
+    cmd: String,
+    args: Vec<String>,
+    allow_udp: bool,
+    verbose: bool,
+}
+
+fn is_known_verb(s: &str) -> bool {
+    matches!(
+        s,
+        "__holder"
+            | "serve"
+            | "spawn"
+            | "list"
+            | "ls"
+            | "attach"
+            | "kill"
+            | "forget"
+            | "send"
+            | "wait"
+            | "history"
+            | "tail"
+            | "report"
+            | "-h"
+            | "--help"
+            | "help"
+            | "-V"
+            | "--version"
+            | "version"
+    )
+}
+
+fn is_local_host(h: &str) -> bool {
+    matches!(h, "localhost" | "local")
+}
+
+fn split_host_target(target: &str) -> (Option<String>, String) {
+    if let Some((host, rest)) = target.split_once('/')
+        && !host.is_empty()
+        && !rest.is_empty()
+    {
+        if is_local_host(host) {
+            return (None, rest.to_owned());
+        }
+        return (Some(host.to_owned()), rest.to_owned());
+    }
+    (None, target.to_owned())
+}
+
+fn parse_invocation(args: Vec<String>) -> Result<Option<ParsedInvocation>, String> {
+    let mut allow_udp = true;
+    let mut verbose = false;
+    let mut positional_and_flags = Vec::with_capacity(args.len());
+    let mut after_sep = false;
+
+    for arg in args {
+        if after_sep {
+            positional_and_flags.push(arg);
+            continue;
+        }
+        match arg.as_str() {
+            "--" => {
+                after_sep = true;
+                positional_and_flags.push(arg);
+            }
+            "--no-udp" => allow_udp = false,
+            "-v" | "--verbose" => verbose = true,
+            _ => positional_and_flags.push(arg),
+        }
+    }
+
+    let mut iter = positional_and_flags.into_iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+
+    if is_known_verb(&first) {
+        return Ok(Some(ParsedInvocation {
+            host: None,
+            cmd: first,
+            args: iter.collect(),
+            allow_udp,
+            verbose,
+        }));
+    }
+
+    if first.starts_with('-') {
+        return Err(format!(
+            "unknown subcommand '{first}' (run `pyttyd --help`)"
+        ));
+    }
+
+    // Positional host syntax: `pyttyd localhost list`, `pyttyd user@server attach dev`.
     let Some(cmd) = iter.next() else {
+        return Err(format!(
+            "missing command for host '{first}' (try `pyttyd {first} list`)"
+        ));
+    };
+    if !is_known_verb(&cmd) {
+        return Err(format!(
+            "unknown command '{cmd}' for host '{first}' (run `pyttyd --help`)"
+        ));
+    }
+    let host = (!is_local_host(&first)).then_some(first);
+    Ok(Some(ParsedInvocation {
+        host,
+        cmd,
+        args: iter.collect(),
+        allow_udp,
+        verbose,
+    }))
+}
+
+#[derive(Clone, Copy)]
+struct RemoteOpts {
+    allow_udp: bool,
+    verbose: bool,
+}
+
+pub fn run(args: Vec<String>) -> Result<(), String> {
+    let Some(inv) = parse_invocation(args)? else {
         print_usage();
         return Ok(());
     };
-    let rest: Vec<String> = iter.collect();
-    match cmd.as_str() {
-        "__holder" => cmd_holder(rest),
+    let opts = RemoteOpts {
+        allow_udp: inv.allow_udp,
+        verbose: inv.verbose,
+    };
+    let host = inv.host.as_deref();
+    match inv.cmd.as_str() {
+        "__holder" => cmd_holder(inv.args),
         "serve" => cmd_serve(),
-        "spawn" => cmd_spawn(rest),
-        "list" | "ls" => cmd_list(rest),
-        "attach" => cmd_attach(rest),
-        "kill" => cmd_kill(rest),
-        "forget" => cmd_forget(rest),
-        "send" => cmd_send(rest),
-        "wait" => cmd_wait(rest),
-        "history" => cmd_history(rest),
-        "tail" => cmd_tail(rest),
-        "report" => cmd_report(rest),
+        "spawn" => cmd_spawn(host, opts, inv.args),
+        "list" | "ls" => cmd_list(host, opts, inv.args),
+        "attach" => cmd_attach(host, opts, inv.args),
+        "kill" => cmd_kill(host, opts, inv.args),
+        "forget" => cmd_forget(host, opts, inv.args),
+        "send" => cmd_send(host, opts, inv.args),
+        "wait" => cmd_wait(host, opts, inv.args),
+        "history" => cmd_history(host, opts, inv.args),
+        "tail" => cmd_tail(host, opts, inv.args),
+        "report" => cmd_report(host, opts, inv.args),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -66,17 +191,31 @@ fn print_usage() {
 pyttyd - persistent terminal session daemon
 
 Usage:
-  pyttyd spawn [--name NAME] [--cwd DIR] [--tag K=V]... [--rows N] [--cols N] [--attach|-a] [-- CMD [ARGS...]]
-  pyttyd serve
-  pyttyd list [--json]
-  pyttyd attach <id-or-name> [--viewer|--readonly] [--detach-keys ctrl-p,ctrl-q|ctrl-]|none]
-  pyttyd kill [--signal SIG] [--forget] <id-or-name>
-  pyttyd forget <id-or-name>
-  pyttyd send <id-or-name> [--enter] <text...>
-  pyttyd wait <id-or-name> [--state done|idle|blocked|error|exited] [--timeout SECS]
-  pyttyd history <id-or-name> [--vt]
-  pyttyd tail <id-or-name> [--follow|-f] [--bytes N]
-  pyttyd report [--session ID] --state <state> [--kind <kind>] [--progress N] [--app NAME] [--title TEXT] [--msg TEXT]"
+  pyttyd [HOST] <command> [args...]
+
+Examples:
+  pyttyd localhost list
+  pyttyd user@server spawn --name dev --attach
+  pyttyd user@server list
+  pyttyd user@server attach dev
+  pyttyd attach user@server/dev
+
+Commands:
+  spawn [--name NAME] [--cwd DIR] [--tag K=V]... [--rows N] [--cols N] [--attach|-a] [-- CMD [ARGS...]]
+  serve
+  list [--json]
+  attach <id-or-name> [--viewer|--readonly] [--detach-keys ctrl-p,ctrl-q|ctrl-]|none]
+  kill [--signal SIG] [--forget] <id-or-name>
+  forget <id-or-name>
+  send <id-or-name> [--enter] <text...>
+  wait <id-or-name> [--state done|idle|blocked|error|exited] [--timeout SECS]
+  history <id-or-name> [--vt]
+  tail <id-or-name> [--follow|-f] [--bytes N]
+  report [--session ID] --state <state> [--kind <kind>] [--progress N] [--app NAME] [--title TEXT] [--msg TEXT]
+
+Global flags:
+  -v, --verbose   Show UDP transport status
+      --no-udp    Force SSH stdio instead of encrypted UDP"
     );
 }
 
@@ -183,8 +322,7 @@ fn cmd_serve() -> Result<(), String> {
     front::run_serve(dir).map_err(|e| e.to_string())
 }
 
-fn cmd_spawn(args: Vec<String>) -> Result<(), String> {
-    let dir = paths::state_dir().map_err(|e| e.to_string())?;
+fn cmd_spawn(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(), String> {
     let mut name = None;
     let mut cwd = None;
     let mut tags = Vec::new();
@@ -241,40 +379,76 @@ fn cmd_spawn(args: Vec<String>) -> Result<(), String> {
         i += 1;
     }
 
-    if cwd.is_none() {
-        cwd = std::env::current_dir()
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned());
-    }
-
-    let id = holder::spawn_holder_process(
-        &dir,
-        name.as_deref(),
-        &command,
-        cwd.as_deref(),
-        &[],
-        size,
-        &tags,
-    )
-    .map_err(|e| e.to_string())?;
-    if attach {
-        attach_session(&dir, &id, Role::Writer, false, default_detach_keys())
+    if let Some(host) = host {
+        let remote = RemoteFront::connect(host, opts.allow_udp, opts.verbose)?;
+        let id = match remote.call(ClientRequest::Spawn {
+            name,
+            command,
+            cwd,
+            env: Vec::new(),
+            size,
+            tags,
+        })? {
+            ClientReply::Spawned(summary) => summary.id,
+            ClientReply::Failed(msg) => return Err(msg),
+            _ => return Err("unexpected spawn reply".into()),
+        };
+        if attach {
+            remote_attach_session(&remote, &id, Role::Writer, false, default_detach_keys())
+        } else {
+            println!("{id}");
+            Ok(())
+        }
     } else {
-        println!("{id}");
-        Ok(())
+        let dir = paths::state_dir().map_err(|e| e.to_string())?;
+        if cwd.is_none() {
+            cwd = std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+        }
+        let id = holder::spawn_holder_process(
+            &dir,
+            name.as_deref(),
+            &command,
+            cwd.as_deref(),
+            &[],
+            size,
+            &tags,
+        )
+        .map_err(|e| e.to_string())?;
+        if attach {
+            attach_session(&dir, &id, Role::Writer, false, default_detach_keys())
+        } else {
+            println!("{id}");
+            Ok(())
+        }
     }
 }
 
-fn cmd_list(args: Vec<String>) -> Result<(), String> {
-    let dir = paths::state_dir().map_err(|e| e.to_string())?;
+fn cmd_list(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(), String> {
     let json = args.iter().any(|a| a == "--json");
-    let sessions = front::list_sessions(&dir).map_err(|e| e.to_string())?;
+    let sessions = if let Some(host) = host {
+        let remote = RemoteFront::connect(host, opts.allow_udp, opts.verbose)?;
+        match remote.call(ClientRequest::Sessions)? {
+            ClientReply::Sessions(list) => list,
+            ClientReply::Failed(msg) => return Err(msg),
+            _ => return Err("unexpected sessions reply".into()),
+        }
+    } else {
+        let dir = paths::state_dir().map_err(|e| e.to_string())?;
+        front::list_sessions(&dir).map_err(|e| e.to_string())?
+    };
+    print_sessions(sessions, json);
+    Ok(())
+}
+
+fn print_sessions(sessions: Vec<SessionSummary>, json: bool) {
     if json {
         println!("{}", sessions_to_json(&sessions));
-        return Ok(());
+        return;
     }
     if sessions.is_empty() {
-        return Ok(());
+        return;
     }
     println!(
         "{:<16}  {:<12}  {:<12}  {:<10}  {:<8}  COMMAND",
@@ -302,7 +476,6 @@ fn cmd_list(args: Vec<String>) -> Result<(), String> {
             s.id, name, state, status, attached, cmd
         );
     }
-    Ok(())
 }
 
 /// Default detach sequence: `Ctrl+P, Ctrl+Q` (Docker/Podman style).
@@ -383,9 +556,6 @@ impl DetachFilter {
                     return (forward, true);
                 }
             } else if self.matched > 0 {
-                // Find the longest proper prefix of `seq` that matches the tail of
-                // `seq[..matched] + [b]` so overlapping inputs like `Ctrl+P, Ctrl+P, Ctrl+Q`
-                // forward only the extra `Ctrl+P` and still detach.
                 let mut candidate = self.seq[..self.matched].to_vec();
                 candidate.push(b);
                 let mut keep = 0;
@@ -425,8 +595,14 @@ impl DetachFilter {
     }
 }
 
-fn cmd_attach(args: Vec<String>) -> Result<(), String> {
-    let dir = paths::state_dir().map_err(|e| e.to_string())?;
+fn resolve_host_and_target(host: Option<&str>, raw_target: &str) -> (Option<String>, String) {
+    if let Some(h) = host {
+        return (Some(h.to_owned()), raw_target.to_owned());
+    }
+    split_host_target(raw_target)
+}
+
+fn cmd_attach(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(), String> {
     let mut target = None;
     let mut role = Role::Writer;
     let mut force_writer = false;
@@ -450,8 +626,199 @@ fn cmd_attach(args: Vec<String>) -> Result<(), String> {
         i += 1;
     }
 
-    let target = target.ok_or("usage: pyttyd attach <id-or-name>")?;
-    attach_session(&dir, &target, role, force_writer, detach_keys)
+    let raw_target = target.ok_or("usage: pyttyd [HOST] attach <id-or-name>")?;
+    let (eff_host, session_target) = resolve_host_and_target(host, &raw_target);
+    if let Some(h) = eff_host {
+        let remote = RemoteFront::connect(&h, opts.allow_udp, opts.verbose)?;
+        remote_attach_session(&remote, &session_target, role, force_writer, detach_keys)
+    } else {
+        let dir = paths::state_dir().map_err(|e| e.to_string())?;
+        attach_session(&dir, &session_target, role, force_writer, detach_keys)
+    }
+}
+
+fn remote_attach_session(
+    remote: &RemoteFront,
+    target: &str,
+    role: Role,
+    force_writer: bool,
+    detach_keys: Vec<u8>,
+) -> Result<(), String> {
+    let _ = remote.call(ClientRequest::Subscribe { events: EVENT_ALL })?;
+    let (session_id, effective_role, offset, snapshot, replay) =
+        match remote.call(ClientRequest::Attach {
+            session: target.to_owned(),
+            role,
+            from_offset: 0,
+            force_writer,
+            want_snapshot: true,
+            client_key: remote.client_key().to_owned(),
+        })? {
+            ClientReply::Attached {
+                session,
+                role,
+                offset,
+                snapshot,
+                replay,
+                ..
+            } => (session, role, offset, snapshot, replay),
+            ClientReply::Failed(msg) => return Err(msg),
+            _ => return Err("unexpected attach reply".into()),
+        };
+
+    {
+        let mut stdout = io::stdout();
+        if let Some(snap) = snapshot {
+            let _ = stdout.write_all(&snap);
+        }
+        if !replay.is_empty() {
+            let _ = stdout.write_all(&replay);
+        }
+        let _ = stdout.flush();
+    }
+    remote.note_attach_offset(&session_id, offset);
+    let _ = remote.send(&ClientRequest::Ack {
+        session: session_id.clone(),
+        offset,
+    });
+
+    let _raw_guard = RawModeGuard::enter();
+    unsafe {
+        libc::signal(
+            libc::SIGWINCH,
+            handle_sigwinch as *const () as libc::sighandler_t,
+        );
+    }
+    let next_seq = AtomicU64::new(1);
+    if effective_role == Role::Writer
+        && let Some(size) = current_tty_size()
+    {
+        let seq = next_seq.fetch_add(1, Ordering::Relaxed);
+        let _ = remote.send(&ClientRequest::Resize {
+            session: session_id.clone(),
+            seq,
+            size,
+        });
+    }
+
+    let mut stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let mut buf = [0u8; 4096];
+    let mut detach_filter = DetachFilter::new(detach_keys);
+
+    loop {
+        if SIGWINCH_FLAG.swap(false, Ordering::Relaxed)
+            && effective_role == Role::Writer
+            && let Some(size) = current_tty_size()
+        {
+            let seq = next_seq.fetch_add(1, Ordering::Relaxed);
+            if remote
+                .send(&ClientRequest::Resize {
+                    session: session_id.clone(),
+                    seq,
+                    size,
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+
+        let expired = detach_filter.flush_expired(Instant::now(), DETACH_PREFIX_TIMEOUT);
+        if !expired.is_empty() && effective_role == Role::Writer {
+            let seq = next_seq.fetch_add(1, Ordering::Relaxed);
+            if remote
+                .send_reliable_input(&session_id, seq, expired)
+                .is_err()
+            {
+                break;
+            }
+        }
+
+        // Drain incoming remote output/events without blocking stdin polling.
+        let mut exited = false;
+        while let Ok(Some(ev)) = remote.recv_event_timeout(Duration::from_millis(0)) {
+            match ev {
+                ClientReply::Output {
+                    session,
+                    offset,
+                    data,
+                    ..
+                } if session == session_id => {
+                    remote.check_gap_fill(&session, offset, data.len());
+                    if stdout.write_all(&data).is_err() || stdout.flush().is_err() {
+                        exited = true;
+                        break;
+                    }
+                    let _ = remote.send(&ClientRequest::Ack { session, offset });
+                }
+                ClientReply::Resync {
+                    session,
+                    offset,
+                    snapshot,
+                    ..
+                } if session == session_id => {
+                    remote.note_attach_offset(&session, offset);
+                    if stdout.write_all(&snapshot).is_err() || stdout.flush().is_err() {
+                        exited = true;
+                        break;
+                    }
+                    let _ = remote.send(&ClientRequest::Ack { session, offset });
+                }
+                ClientReply::Event(SessionEvent::Exited { session, .. })
+                    if session == session_id =>
+                {
+                    exited = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if exited {
+            break;
+        }
+
+        remote.tick();
+
+        let mut pfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 20) };
+        if rc <= 0 {
+            continue;
+        }
+        match stdin.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let (forward, should_detach) = detach_filter.feed(&buf[..n], Instant::now());
+                if !forward.is_empty() && effective_role == Role::Writer {
+                    let seq = next_seq.fetch_add(1, Ordering::Relaxed);
+                    if remote
+                        .send_reliable_input(&session_id, seq, forward)
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                if should_detach {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+
+    let _ = remote.send(&ClientRequest::Detach {
+        session: session_id,
+    });
+    if io::IsTerminal::is_terminal(&io::stdout()) {
+        let _ = io::stdout().write_all(b"\x1b[?25h");
+        let _ = io::stdout().flush();
+    }
+    Ok(())
 }
 
 fn attach_session(
@@ -637,8 +1004,7 @@ fn attach_session(
     Ok(())
 }
 
-fn cmd_kill(args: Vec<String>) -> Result<(), String> {
-    let dir = paths::state_dir().map_err(|e| e.to_string())?;
+fn cmd_kill(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(), String> {
     let mut signal = libc::SIGTERM;
     let mut forget = false;
     let mut target = None;
@@ -658,8 +1024,51 @@ fn cmd_kill(args: Vec<String>) -> Result<(), String> {
         i += 1;
     }
 
-    let target = target.ok_or("usage: pyttyd kill [--signal SIG] [--forget] <id-or-name>")?;
-    let (_, path) = front::resolve_session_socket(&dir, &target)?;
+    let raw_target =
+        target.ok_or("usage: pyttyd [HOST] kill [--signal SIG] [--forget] <id-or-name>")?;
+    let (eff_host, session_target) = resolve_host_and_target(host, &raw_target);
+    if let Some(h) = eff_host {
+        let remote = RemoteFront::connect(&h, opts.allow_udp, opts.verbose)?;
+        match remote.call(ClientRequest::Kill {
+            session: session_target.clone(),
+            signal,
+        })? {
+            ClientReply::Ok => {}
+            ClientReply::Failed(msg) => {
+                let already_exited = forget
+                    && matches!(
+                        remote.call(ClientRequest::Sessions),
+                        Ok(ClientReply::Sessions(list)) if paths::resolve_session_id(&list, &session_target)
+                            .is_ok_and(|s| !matches!(s.state, SessionLifecycle::Running))
+                    );
+                if !already_exited {
+                    return Err(msg);
+                }
+            }
+            _ => return Err("unexpected kill reply".into()),
+        }
+        if forget {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Ok(ClientReply::Sessions(list)) = remote.call(ClientRequest::Sessions) {
+                    match paths::resolve_session_id(&list, &session_target) {
+                        Ok(info) if !matches!(info.state, SessionLifecycle::Running) => {
+                            let _ = remote.call(ClientRequest::Forget {
+                                session: info.id.clone(),
+                            });
+                            return Ok(());
+                        }
+                        Ok(_) => thread::sleep(Duration::from_millis(25)),
+                        Err(_) => return Ok(()),
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let dir = paths::state_dir().map_err(|e| e.to_string())?;
+    let (_, path) = front::resolve_session_socket(&dir, &session_target)?;
     match front::call_holder(&path, HolderRequest::Kill { signal }).map_err(|e| e.to_string())? {
         HolderReply::Ok => {}
         HolderReply::Failed(msg) => {
@@ -688,10 +1097,24 @@ fn cmd_kill(args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_forget(args: Vec<String>) -> Result<(), String> {
+fn cmd_forget(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(), String> {
+    let raw_target = args
+        .first()
+        .ok_or("usage: pyttyd [HOST] forget <id-or-name>")?;
+    let (eff_host, session_target) = resolve_host_and_target(host, raw_target);
+    if let Some(h) = eff_host {
+        let remote = RemoteFront::connect(&h, opts.allow_udp, opts.verbose)?;
+        return match remote.call(ClientRequest::Forget {
+            session: session_target,
+        })? {
+            ClientReply::Ok => Ok(()),
+            ClientReply::Failed(msg) => Err(msg),
+            _ => Err("unexpected forget reply".into()),
+        };
+    }
+
     let dir = paths::state_dir().map_err(|e| e.to_string())?;
-    let target = args.first().ok_or("usage: pyttyd forget <id-or-name>")?;
-    let (_, path) = front::resolve_session_socket(&dir, target)?;
+    let (_, path) = front::resolve_session_socket(&dir, &session_target)?;
     match front::call_holder(&path, HolderRequest::Forget).map_err(|e| e.to_string())? {
         HolderReply::Ok => Ok(()),
         HolderReply::Failed(msg) => Err(msg),
@@ -699,8 +1122,7 @@ fn cmd_forget(args: Vec<String>) -> Result<(), String> {
     }
 }
 
-fn cmd_send(args: Vec<String>) -> Result<(), String> {
-    let dir = paths::state_dir().map_err(|e| e.to_string())?;
+fn cmd_send(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(), String> {
     let mut enter = false;
     let mut target = None;
     let mut parts = Vec::new();
@@ -713,13 +1135,42 @@ fn cmd_send(args: Vec<String>) -> Result<(), String> {
             parts.push(arg);
         }
     }
-    let target = target.ok_or("usage: pyttyd send <id-or-name> [--enter] <text...>")?;
+    let raw_target = target.ok_or("usage: pyttyd [HOST] send <id-or-name> [--enter] <text...>")?;
     let mut text = parts.join(" ");
     if enter {
         text.push('\r');
     }
 
-    let (_, path) = front::resolve_session_socket(&dir, &target)?;
+    let (eff_host, session_target) = resolve_host_and_target(host, &raw_target);
+    if let Some(h) = eff_host {
+        let remote = RemoteFront::connect(&h, opts.allow_udp, opts.verbose)?;
+        let sid = match remote.call(ClientRequest::Attach {
+            session: session_target,
+            role: Role::Writer,
+            from_offset: 0,
+            force_writer: false,
+            want_snapshot: false,
+            client_key: remote.client_key().to_owned(),
+        })? {
+            ClientReply::Attached { session, .. } => session,
+            ClientReply::Failed(msg) => return Err(msg),
+            _ => return Err("unexpected attach reply".into()),
+        };
+        match remote.call(ClientRequest::Input {
+            session: sid.clone(),
+            seq: 1,
+            data: text.into_bytes(),
+        })? {
+            ClientReply::Ok => {}
+            ClientReply::Failed(msg) => return Err(msg),
+            _ => return Err("unexpected input reply".into()),
+        }
+        let _ = remote.call(ClientRequest::Detach { session: sid });
+        return Ok(());
+    }
+
+    let dir = paths::state_dir().map_err(|e| e.to_string())?;
+    let (_, path) = front::resolve_session_socket(&dir, &session_target)?;
     let (stream, _) = holder::connect_holder(&path).map_err(|e| e.to_string())?;
     let mut w = BufWriter::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut r = BufReader::new(stream);
@@ -752,8 +1203,7 @@ fn cmd_send(args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_wait(args: Vec<String>) -> Result<(), String> {
-    let dir = paths::state_dir().map_err(|e| e.to_string())?;
+fn cmd_wait(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(), String> {
     let mut target = None;
     let mut desired = "done".to_owned();
     let mut timeout_secs: Option<u64> = None;
@@ -780,10 +1230,49 @@ fn cmd_wait(args: Vec<String>) -> Result<(), String> {
         i += 1;
     }
 
-    let target = target.ok_or(
-        "usage: pyttyd wait <id-or-name> [--state done|idle|blocked|error|exited] [--timeout SECS]",
+    let raw_target = target.ok_or(
+        "usage: pyttyd [HOST] wait <id-or-name> [--state done|idle|blocked|error|exited] [--timeout SECS]",
     )?;
-    let (_, path) = front::resolve_session_socket(&dir, &target)?;
+    let (eff_host, session_target) = resolve_host_and_target(host, &raw_target);
+    if let Some(h) = eff_host {
+        let remote = RemoteFront::connect(&h, opts.allow_udp, opts.verbose)?;
+        let _ = remote.call(ClientRequest::Subscribe { events: EVENT_ALL })?;
+        let sessions = match remote.call(ClientRequest::Sessions)? {
+            ClientReply::Sessions(list) => list,
+            ClientReply::Failed(msg) => return Err(msg),
+            _ => return Err("unexpected sessions reply".into()),
+        };
+        let summary = paths::resolve_session_id(&sessions, &session_target)?;
+        if matches_wait(summary, &desired) {
+            return Ok(());
+        }
+        let sid = summary.id.clone();
+        let deadline = timeout_secs.map(|s| Instant::now() + Duration::from_secs(s));
+        loop {
+            if let Some(d) = deadline
+                && Instant::now() >= d
+            {
+                return Err(format!("timed out waiting for state '{desired}'"));
+            }
+            match remote.recv_event_timeout(Duration::from_millis(200))? {
+                Some(ClientReply::Event(SessionEvent::Exited { session, .. }))
+                    if session == sid =>
+                {
+                    return Ok(());
+                }
+                Some(ClientReply::Event(SessionEvent::StatusChanged {
+                    session,
+                    status: Some(ref st),
+                })) if session == sid && st.state.as_str() == desired => {
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let dir = paths::state_dir().map_err(|e| e.to_string())?;
+    let (_, path) = front::resolve_session_socket(&dir, &session_target)?;
     let (stream, _) = holder::connect_holder(&path).map_err(|e| e.to_string())?;
     stream
         .set_read_timeout(Some(Duration::from_millis(200)))
@@ -850,26 +1339,37 @@ fn matches_wait(summary: &SessionSummary, desired: &str) -> bool {
         .is_some_and(|st| st.state.as_str() == desired)
 }
 
-fn cmd_history(args: Vec<String>) -> Result<(), String> {
-    let dir = paths::state_dir().map_err(|e| e.to_string())?;
+fn cmd_history(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(), String> {
     let vt = args.iter().any(|a| a == "--vt");
-    let target = args
+    let raw_target = args
         .iter()
         .find(|a| !a.starts_with('-'))
-        .ok_or("usage: pyttyd history <id-or-name> [--vt]")?;
-    let (_, path) = front::resolve_session_socket(&dir, target)?;
-    match front::call_holder(&path, HolderRequest::History { vt }).map_err(|e| e.to_string())? {
-        HolderReply::History(data) => {
-            io::stdout().write_all(&data).map_err(|e| e.to_string())?;
-            io::stdout().flush().map_err(|e| e.to_string())
+        .ok_or("usage: pyttyd [HOST] history <id-or-name> [--vt]")?;
+    let (eff_host, session_target) = resolve_host_and_target(host, raw_target);
+    let data = if let Some(h) = eff_host {
+        let remote = RemoteFront::connect(&h, opts.allow_udp, opts.verbose)?;
+        match remote.call(ClientRequest::History {
+            session: session_target,
+            vt,
+        })? {
+            ClientReply::History { data, .. } => data,
+            ClientReply::Failed(msg) => return Err(msg),
+            _ => return Err("unexpected history reply".into()),
         }
-        HolderReply::Failed(msg) => Err(msg),
-        _ => Err("unexpected history reply".into()),
-    }
+    } else {
+        let dir = paths::state_dir().map_err(|e| e.to_string())?;
+        let (_, path) = front::resolve_session_socket(&dir, &session_target)?;
+        match front::call_holder(&path, HolderRequest::History { vt }).map_err(|e| e.to_string())? {
+            HolderReply::History(data) => data,
+            HolderReply::Failed(msg) => return Err(msg),
+            _ => return Err("unexpected history reply".into()),
+        }
+    };
+    io::stdout().write_all(&data).map_err(|e| e.to_string())?;
+    io::stdout().flush().map_err(|e| e.to_string())
 }
 
-fn cmd_tail(args: Vec<String>) -> Result<(), String> {
-    let dir = paths::state_dir().map_err(|e| e.to_string())?;
+fn cmd_tail(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(), String> {
     let mut follow = false;
     let mut bytes_limit: Option<usize> = None;
     let mut target = None;
@@ -892,8 +1392,74 @@ fn cmd_tail(args: Vec<String>) -> Result<(), String> {
         }
         i += 1;
     }
-    let target = target.ok_or("usage: pyttyd tail <id-or-name> [--follow|-f] [--bytes N]")?;
-    let (_, path) = front::resolve_session_socket(&dir, &target)?;
+    let raw_target =
+        target.ok_or("usage: pyttyd [HOST] tail <id-or-name> [--follow|-f] [--bytes N]")?;
+    let (eff_host, session_target) = resolve_host_and_target(host, &raw_target);
+    if let Some(h) = eff_host {
+        let remote = RemoteFront::connect(&h, opts.allow_udp, opts.verbose)?;
+        if follow {
+            let _ = remote.call(ClientRequest::Subscribe { events: EVENT_ALL })?;
+        }
+        let mut stdout = io::stdout();
+        let (sid, offset) = match remote.call(ClientRequest::Attach {
+            session: session_target,
+            role: Role::Viewer,
+            from_offset: 0,
+            force_writer: false,
+            want_snapshot: false,
+            client_key: remote.client_key().to_owned(),
+        })? {
+            ClientReply::Attached {
+                session,
+                replay,
+                offset,
+                ..
+            } => {
+                let slice = match bytes_limit {
+                    Some(limit) if replay.len() > limit => &replay[replay.len() - limit..],
+                    _ => &replay,
+                };
+                let _ = stdout.write_all(slice);
+                let _ = stdout.flush();
+                (session, offset)
+            }
+            ClientReply::Failed(msg) => return Err(msg),
+            _ => return Err("unexpected attach reply".into()),
+        };
+        if !follow {
+            let _ = remote.send(&ClientRequest::Detach { session: sid });
+            return Ok(());
+        }
+        let _ = remote.send(&ClientRequest::Ack {
+            session: sid.clone(),
+            offset,
+        });
+        loop {
+            match remote.recv_event_timeout(Duration::from_millis(200))? {
+                Some(ClientReply::Output {
+                    session,
+                    offset,
+                    data,
+                    ..
+                }) if session == sid => {
+                    if stdout.write_all(&data).is_err() || stdout.flush().is_err() {
+                        break;
+                    }
+                    let _ = remote.send(&ClientRequest::Ack { session, offset });
+                }
+                Some(ClientReply::Event(SessionEvent::Exited { session, .. }))
+                    if session == sid =>
+                {
+                    break;
+                }
+                _ => remote.tick(),
+            }
+        }
+        return Ok(());
+    }
+
+    let dir = paths::state_dir().map_err(|e| e.to_string())?;
+    let (_, path) = front::resolve_session_socket(&dir, &session_target)?;
     let (stream, _) = holder::connect_holder(&path).map_err(|e| e.to_string())?;
     let mut w = BufWriter::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut r = BufReader::new(stream);
@@ -952,8 +1518,7 @@ fn cmd_tail(args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_report(args: Vec<String>) -> Result<(), String> {
-    let dir = paths::state_dir().map_err(|e| e.to_string())?;
+fn cmd_report(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(), String> {
     let mut session = std::env::var("PYTTYD_SESSION").ok();
     let mut state = None;
     let mut kind = None;
@@ -1005,7 +1570,7 @@ fn cmd_report(args: Vec<String>) -> Result<(), String> {
         i += 1;
     }
 
-    let session = session.ok_or("missing --session (and PYTTYD_SESSION is unset)")?;
+    let raw_session = session.ok_or("missing --session (and PYTTYD_SESSION is unset)")?;
     let state = state.ok_or("missing --state")?;
     let report = ProgramStatusReport::new(
         None,
@@ -1018,7 +1583,21 @@ fn cmd_report(args: Vec<String>) -> Result<(), String> {
     )
     .map_err(str::to_owned)?;
 
-    let (_, path) = front::resolve_session_socket(&dir, &session)?;
+    let (eff_host, session_target) = resolve_host_and_target(host, &raw_session);
+    if let Some(h) = eff_host {
+        let remote = RemoteFront::connect(&h, opts.allow_udp, opts.verbose)?;
+        return match remote.call(ClientRequest::Report {
+            session: session_target,
+            report,
+        })? {
+            ClientReply::Ok => Ok(()),
+            ClientReply::Failed(msg) => Err(msg),
+            _ => Err("unexpected report reply".into()),
+        };
+    }
+
+    let dir = paths::state_dir().map_err(|e| e.to_string())?;
+    let (_, path) = front::resolve_session_socket(&dir, &session_target)?;
     match front::call_holder(&path, HolderRequest::Report { report }).map_err(|e| e.to_string())? {
         HolderReply::Ok => Ok(()),
         HolderReply::Failed(msg) => Err(msg),
@@ -1166,6 +1745,59 @@ fn sessions_to_json(sessions: &[SessionSummary]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_invocation_positional_host_and_flags() {
+        let p = parse_invocation(s(&["localhost", "list"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.host, None);
+        assert_eq!(p.cmd, "list");
+
+        let p = parse_invocation(s(&["user@server", "attach", "dev"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.host.as_deref(), Some("user@server"));
+        assert_eq!(p.cmd, "attach");
+        assert_eq!(p.args, s(&["dev"]));
+
+        let p = parse_invocation(s(&[
+            "-v",
+            "--no-udp",
+            "user@server",
+            "spawn",
+            "--name",
+            "x",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(p.host.as_deref(), Some("user@server"));
+        assert_eq!(p.cmd, "spawn");
+        assert!(p.verbose);
+        assert!(!p.allow_udp);
+
+        let p = parse_invocation(s(&["list"])).unwrap().unwrap();
+        assert_eq!(p.host, None);
+        assert_eq!(p.cmd, "list");
+
+        assert!(parse_invocation(s(&["user@server"])).is_err());
+        assert!(parse_invocation(s(&["user@server", "bogus"])).is_err());
+    }
+
+    #[test]
+    fn split_host_target_shorthand() {
+        assert_eq!(
+            split_host_target("user@server/dev"),
+            (Some("user@server".into()), "dev".into())
+        );
+        assert_eq!(split_host_target("localhost/dev"), (None, "dev".into()));
+        assert_eq!(split_host_target("local/dev"), (None, "dev".into()));
+        assert_eq!(split_host_target("dev"), (None, "dev".into()));
+    }
 
     #[test]
     fn parse_detach_keys_variants() {

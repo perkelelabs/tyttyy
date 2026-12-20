@@ -1342,3 +1342,161 @@ fn bulk_throughput_benchmark() {
         mib_per_s, received, elapsed, resyncs
     );
 }
+
+#[test]
+fn remote_cli_verbs_over_udp() {
+    let dir = TestDir::new("rcli");
+    let bin = bin_path();
+    let transport = format!("{} serve", bin.display());
+
+    let spawn = Command::new(&bin)
+        .env("PYTTYD_STATE_DIR", &dir.path)
+        .env("PYTTYD_TRANSPORT", &transport)
+        .env("PYTTYD_UDP_HOST", "127.0.0.1")
+        .args([
+            "-v",
+            "127.0.0.1",
+            "spawn",
+            "--name",
+            "rtest",
+            "--",
+            "/bin/sh",
+            "-c",
+            "cat",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        spawn.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&spawn.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&spawn.stderr);
+    assert!(
+        stderr.contains("udp connected to 127.0.0.1:"),
+        "expected UDP upgrade log, got stderr={stderr:?}"
+    );
+
+    let list = Command::new(&bin)
+        .env("PYTTYD_STATE_DIR", &dir.path)
+        .env("PYTTYD_TRANSPORT", &transport)
+        .env("PYTTYD_UDP_HOST", "127.0.0.1")
+        .args(["127.0.0.1", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    let json = String::from_utf8_lossy(&list.stdout);
+    assert!(json.contains("\"rtest\""), "json={json}");
+
+    let send = Command::new(&bin)
+        .env("PYTTYD_STATE_DIR", &dir.path)
+        .env("PYTTYD_TRANSPORT", &transport)
+        .env("PYTTYD_UDP_HOST", "127.0.0.1")
+        .args(["127.0.0.1", "send", "rtest", "--enter", "CLI_UDP_OK"])
+        .status()
+        .unwrap();
+    assert!(send.success());
+
+    thread::sleep(Duration::from_millis(100));
+
+    let hist = Command::new(&bin)
+        .env("PYTTYD_STATE_DIR", &dir.path)
+        .env("PYTTYD_TRANSPORT", &transport)
+        .env("PYTTYD_UDP_HOST", "127.0.0.1")
+        .args(["127.0.0.1", "history", "rtest"])
+        .output()
+        .unwrap();
+    assert!(hist.status.success());
+    let hist_text = String::from_utf8_lossy(&hist.stdout);
+    assert!(
+        hist_text.contains("CLI_UDP_OK"),
+        "history did not contain CLI_UDP_OK: {hist_text:?}"
+    );
+
+    let kill = Command::new(&bin)
+        .env("PYTTYD_STATE_DIR", &dir.path)
+        .env("PYTTYD_TRANSPORT", &transport)
+        .env("PYTTYD_UDP_HOST", "127.0.0.1")
+        .args(["127.0.0.1", "kill", "--forget", "rtest"])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+}
+
+#[test]
+fn udp_survives_stdio_eof_and_exits_on_close() {
+    let dir = TestDir::new("ueof");
+    let mut cmd = Command::new(bin_path());
+    cmd.arg("serve")
+        .env("PYTTYD_STATE_DIR", &dir.path)
+        .env("PYTTYD_UDP_IDLE_SECS", "30")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = cmd.spawn().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let client = FrontClient::new(Box::new(stdout), Box::new(stdin));
+    assert!(matches!(
+        client
+            .call(ClientRequest::Hello {
+                major: PROTOCOL_MAJOR,
+                minor: PROTOCOL_MINOR,
+            })
+            .unwrap(),
+        ClientReply::Hello { .. }
+    ));
+
+    let (port, key) = match client
+        .call(ClientRequest::OpenUdp {
+            bind_ip: Some("127.0.0.1".into()),
+        })
+        .unwrap()
+    {
+        ClientReply::UdpReady { port, key } => (port, key),
+        other => panic!("unexpected: {other:?}"),
+    };
+    let server_addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let sender = UdpSender::new(sock.try_clone().unwrap(), key, DIR_CLIENT_TO_SERVER);
+
+    sender
+        .send_kind(server_addr, DatagramKind::Ping, 0, b"before-eof")
+        .unwrap();
+    let mut buf = [0u8; 2048];
+    let (n, _) = sock.recv_from(&mut buf).unwrap();
+    let pong = udp::decode_datagram(&key, DIR_SERVER_TO_CLIENT, &buf[..n]).unwrap();
+    assert_eq!(pong.kind, DatagramKind::Pong);
+
+    // Close SSH stdio completely by dropping FrontClient.
+    drop(client);
+    thread::sleep(Duration::from_millis(200));
+
+    // Remote `serve` must still be alive and answering authenticated UDP pings!
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "serve exited prematurely after stdio EOF"
+    );
+    sender
+        .send_kind(server_addr, DatagramKind::Ping, 0, b"after-eof")
+        .unwrap();
+    let (n, _) = sock.recv_from(&mut buf).unwrap();
+    let pong = udp::decode_datagram(&key, DIR_SERVER_TO_CLIENT, &buf[..n]).unwrap();
+    assert_eq!(pong.kind, DatagramKind::Pong);
+    assert_eq!(pong.payload, b"after-eof");
+
+    // Sending authenticated Close must shut down `serve` promptly.
+    sender
+        .send_kind(server_addr, DatagramKind::Close, 0, b"bye")
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            assert!(st.success(), "serve exited non-zero after Close: {st}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "serve did not exit after Close");
+        thread::sleep(Duration::from_millis(20));
+    }
+}

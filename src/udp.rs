@@ -31,6 +31,7 @@ pub enum DatagramKind {
     Pong = 2,
     ClientFrame = 3,
     ServerFrame = 4,
+    Close = 5,
 }
 
 impl DatagramKind {
@@ -40,6 +41,7 @@ impl DatagramKind {
             2 => Some(Self::Pong),
             3 => Some(Self::ClientFrame),
             4 => Some(Self::ServerFrame),
+            5 => Some(Self::Close),
             _ => None,
         }
     }

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -128,9 +128,20 @@ impl HolderLink {
     }
 }
 
+const DEFAULT_UDP_IDLE_SECS: u64 = 600;
+
 struct UdpState {
     sender: UdpSender,
     peer: Mutex<Option<SocketAddr>>,
+    last_rx: Mutex<Instant>,
+}
+
+fn udp_idle_timeout() -> Duration {
+    let secs = std::env::var("PYTTYD_UDP_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_UDP_IDLE_SECS);
+    Duration::from_secs(secs)
 }
 
 struct FrontShared {
@@ -422,6 +433,22 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
         handle_client_request(&shared, frame.req_id, req);
     }
 
+    // If an authenticated UDP peer is active, keep serving over UDP even after SSH stdio closes.
+    let idle_timeout = udp_idle_timeout();
+    while !shared.stop.load(Ordering::Relaxed) {
+        let Some(udp_state) = shared.udp.lock().clone() else {
+            break;
+        };
+        if udp_state.peer.lock().is_none() {
+            break;
+        }
+        let elapsed = udp_state.last_rx.lock().elapsed();
+        if elapsed >= idle_timeout {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
     shared.stop.store(true, Ordering::Relaxed);
     drop(shared);
     let _ = watcher_handle.join();
@@ -703,6 +730,7 @@ fn open_udp_transport(
     let udp_state = Arc::new(UdpState {
         sender: UdpSender::new(socket, key, DIR_SERVER_TO_CLIENT),
         peer: Mutex::new(None),
+        last_rx: Mutex::new(Instant::now()),
     });
     *shared.udp.lock() = Some(udp_state.clone());
 
@@ -723,6 +751,7 @@ fn open_udp_transport(
             }
             // Roaming: any authenticated packet updates the peer address without a new ssh.
             *udp_state.peer.lock() = Some(src);
+            *udp_state.last_rx.lock() = Instant::now();
             match dgram.kind {
                 DatagramKind::Ping => {
                     let _ = udp_state.sender.send_kind(
@@ -731,6 +760,10 @@ fn open_udp_transport(
                         dgram.channel,
                         &dgram.payload,
                     );
+                }
+                DatagramKind::Close => {
+                    rx_shared.stop.store(true, Ordering::Relaxed);
+                    break;
                 }
                 DatagramKind::ClientFrame => {
                     let Some(frame) = reassembler.push(dgram.channel, &dgram.payload) else {
