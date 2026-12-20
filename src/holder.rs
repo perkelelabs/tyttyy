@@ -267,9 +267,11 @@ pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
         }
     };
     let sock_path = sessions_dir.join(format!("{}.sock", cfg.id));
+    let tmp_sock_path = sessions_dir.join(format!("{}.tmp", cfg.id));
+    let _ = std::fs::remove_file(&tmp_sock_path);
     let _ = std::fs::remove_file(&sock_path);
 
-    let listener = match UnixListener::bind(&sock_path) {
+    let listener = match UnixListener::bind(&tmp_sock_path) {
         Ok(l) => l,
         Err(err) => {
             if let Some(fd) = cfg.ready_fd {
@@ -278,8 +280,20 @@ pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
             return Err(err);
         }
     };
-    let _ = paths::set_private_socket(&sock_path);
-    listener.set_nonblocking(true)?;
+    if let Err(err) = paths::set_private_socket(&tmp_sock_path) {
+        let _ = std::fs::remove_file(&tmp_sock_path);
+        if let Some(fd) = cfg.ready_fd {
+            pty::notify_ready(fd, &format!("chmod: {err}"));
+        }
+        return Err(err);
+    }
+    if let Err(err) = listener.set_nonblocking(true) {
+        let _ = std::fs::remove_file(&tmp_sock_path);
+        if let Some(fd) = cfg.ready_fd {
+            pty::notify_ready(fd, &format!("nonblock: {err}"));
+        }
+        return Err(err);
+    }
 
     scope::enter_holder_scope(&cfg.id);
 
@@ -294,7 +308,7 @@ pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
     {
         Ok(s) => s,
         Err(err) => {
-            let _ = std::fs::remove_file(&sock_path);
+            let _ = std::fs::remove_file(&tmp_sock_path);
             if let Some(fd) = cfg.ready_fd {
                 pty::notify_ready(fd, &format!("spawn: {err}"));
             }
@@ -305,7 +319,7 @@ pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
     let vt = match HolderVt::new(cfg.size) {
         Ok(v) => v,
         Err(err) => {
-            let _ = std::fs::remove_file(&sock_path);
+            let _ = std::fs::remove_file(&tmp_sock_path);
             if let Some(fd) = cfg.ready_fd {
                 pty::notify_ready(fd, &err);
             }
@@ -313,7 +327,16 @@ pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
         }
     };
 
-    let (wake_rx, wake_tx) = pty::wake_pipe()?;
+    let (wake_rx, wake_tx) = match pty::wake_pipe() {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_sock_path);
+            if let Some(fd) = cfg.ready_fd {
+                pty::notify_ready(fd, &format!("wake pipe: {err}"));
+            }
+            return Err(err);
+        }
+    };
     let echo = pty::echo_enabled(&spawned.master);
     let fg = pty::foreground_process(&spawned.master);
 
@@ -341,6 +364,16 @@ pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
             last_fg_poll: Instant::now(),
         }),
     });
+
+    // Atomically publish the already-listening 0600 socket so watchers never see
+    // a newly created `.sock` before `listen()` and permissions are ready.
+    if let Err(err) = std::fs::rename(&tmp_sock_path, &sock_path) {
+        let _ = std::fs::remove_file(&tmp_sock_path);
+        if let Some(fd) = cfg.ready_fd {
+            pty::notify_ready(fd, &format!("publish socket: {err}"));
+        }
+        return Err(err);
+    }
 
     if let Some(fd) = cfg.ready_fd {
         pty::notify_ready(fd, "ok");

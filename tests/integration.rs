@@ -1712,3 +1712,64 @@ fn sighup_terminates_child_process() {
         thread::sleep(Duration::from_millis(30));
     }
 }
+
+#[test]
+fn rapid_spawn_while_subscribed_and_listing() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TestDir::new("rapid-spawn");
+    let srv = ServeProc::start(&dir.path, &[]);
+
+    let sub_reply = srv
+        .client
+        .call(ClientRequest::Subscribe {
+            events: pyttyd::proto::EVENT_ALL,
+        })
+        .unwrap();
+    assert!(matches!(sub_reply, ClientReply::Ok));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let dir_bg = dir.path.clone();
+    let lister = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let _ = front::list_sessions(&dir_bg);
+        }
+    });
+
+    let mut ids = Vec::new();
+    for i in 0..25 {
+        let reply = srv
+            .client
+            .call(ClientRequest::Spawn {
+                name: Some(format!("rapid-{i}")),
+                command: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+                cwd: None,
+                env: Vec::new(),
+                size: PtySize::default(),
+                tags: Vec::new(),
+            })
+            .unwrap();
+        match reply {
+            ClientReply::Spawned(s) => ids.push(s.id),
+            other => panic!("spawn {i} failed: {other:?}"),
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    lister.join().unwrap();
+
+    let listed = match srv.client.call(ClientRequest::Sessions).unwrap() {
+        ClientReply::Sessions(list) => list,
+        other => panic!("unexpected Sessions reply: {other:?}"),
+    };
+    for id in &ids {
+        assert!(
+            listed.iter().any(|s| &s.id == id),
+            "session {id} missing from Sessions reply"
+        );
+        let sock = pyttyd::paths::socket_path(&dir.path, id);
+        assert!(sock.exists(), "socket missing for session {id}: {sock:?}");
+    }
+}

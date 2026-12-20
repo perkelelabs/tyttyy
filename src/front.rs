@@ -29,6 +29,18 @@ use crate::udp::{
     UdpSender,
 };
 
+/// Unlink a socket path only if a second probe after a short delay still returns
+/// `ConnectionRefused`, preventing races against newly starting holders.
+fn remove_if_dead_socket(path: &Path) -> bool {
+    thread::sleep(Duration::from_millis(15));
+    match UnixStream::connect(path) {
+        Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+            std::fs::remove_file(path).is_ok()
+        }
+        _ => false,
+    }
+}
+
 /// Scan `<state_dir>/sessions/*.sock`, cleaning up dead sockets, and return all live
 /// session summaries sorted by creation time.
 pub fn list_sessions(state_dir: &Path) -> io::Result<Vec<SessionSummary>> {
@@ -46,13 +58,8 @@ pub fn list_sessions(state_dir: &Path) -> io::Result<Vec<SessionSummary>> {
         }
         match holder::query_holder_info(&path) {
             Ok(summary) => out.push(summary),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                ) =>
-            {
-                let _ = std::fs::remove_file(&path);
+            Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                remove_if_dead_socket(&path);
             }
             Err(_) => {}
         }
@@ -219,6 +226,22 @@ impl FrontShared {
             .map_err(|e| format!("connect {session_id}: {e}"))
     }
 
+    fn ensure_connected(
+        self: &Arc<Self>,
+        session_id: &str,
+        sock_path: &Path,
+    ) -> io::Result<Arc<HolderLink>> {
+        {
+            let map = self.holders.lock();
+            if let Some(link) = map.get(session_id)
+                && !link.dead.load(Ordering::Relaxed)
+            {
+                return Ok(link.clone());
+            }
+        }
+        self.connect_socket(sock_path)
+    }
+
     fn connect_socket(self: &Arc<Self>, sock_path: &Path) -> io::Result<Arc<HolderLink>> {
         let (stream, session_id) = holder::connect_holder(sock_path)?;
         let read_stream = stream.try_clone()?;
@@ -238,6 +261,11 @@ impl FrontShared {
         let old = self.holders.lock().insert(session_id.clone(), link.clone());
         if let Some(prev) = old {
             prev.dead.store(true, Ordering::Relaxed);
+            let _ = prev
+                .writer
+                .lock()
+                .get_ref()
+                .shutdown(std::net::Shutdown::Both);
         }
 
         let shared = self.clone();
@@ -367,14 +395,10 @@ impl FrontShared {
                         }
                     }
                 }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                    ) =>
-                {
-                    let _ = std::fs::remove_file(&path);
-                    live_ids.remove(&id);
+                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                    if remove_if_dead_socket(&path) {
+                        live_ids.remove(&id);
+                    }
                 }
                 Err(_) => {}
             }
@@ -510,12 +534,14 @@ fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequ
                     }
                     match summary {
                         Ok(summary) => {
-                            shared.known_sessions.lock().insert(summary.id.clone());
+                            let is_new = shared.known_sessions.lock().insert(summary.id.clone());
                             if shared.subscribed_mask.load(Ordering::Relaxed) != 0 {
-                                let _ = shared.connect_socket(&path);
-                                let ev = SessionEvent::Created(summary.clone());
-                                if shared.event_enabled(&ev) {
-                                    shared.send_client(0, ClientReply::Event(ev));
+                                let _ = shared.ensure_connected(&summary.id, &path);
+                                if is_new {
+                                    let ev = SessionEvent::Created(summary.clone());
+                                    if shared.event_enabled(&ev) {
+                                        shared.send_client(0, ClientReply::Event(ev));
+                                    }
                                 }
                             }
                             shared.send_client(req_id, ClientReply::Spawned(summary));
