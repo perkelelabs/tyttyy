@@ -1500,3 +1500,140 @@ fn udp_survives_stdio_eof_and_exits_on_close() {
         thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn remote_serve_bridge_over_udp() {
+    let dir = TestDir::new("bridge");
+    let bin = bin_path();
+    let transport = format!("{} serve", bin.display());
+    let mut child = Command::new(&bin)
+        .args(["-v", "127.0.0.1", "serve"])
+        .env("PYTTYD_STATE_DIR", &dir.path)
+        .env("PYTTYD_TRANSPORT", &transport)
+        .env("PYTTYD_UDP_HOST", "127.0.0.1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let client = FrontClient::new(Box::new(stdout), Box::new(stdin));
+
+    let hello = client
+        .call(ClientRequest::Hello {
+            major: PROTOCOL_MAJOR,
+            minor: PROTOCOL_MINOR,
+        })
+        .unwrap();
+    assert!(matches!(hello, ClientReply::Hello { .. }));
+
+    let sub = client
+        .call(ClientRequest::Subscribe { events: EVENT_ALL })
+        .unwrap();
+    assert!(matches!(sub, ClientReply::Ok));
+
+    let spawned = match client
+        .call(ClientRequest::Spawn {
+            name: Some("bridge-test".into()),
+            command: vec!["/bin/sh".into(), "-c".into(), "cat".into()],
+            cwd: None,
+            env: Vec::new(),
+            size: PtySize::default(),
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        ClientReply::Spawned(s) => s,
+        other => panic!("unexpected spawn reply: {other:?}"),
+    };
+
+    let attached = client
+        .call(ClientRequest::Attach {
+            session: spawned.id.clone(),
+            role: Role::Writer,
+            from_offset: 0,
+            force_writer: false,
+            want_snapshot: false,
+            client_key: "bridge-it".into(),
+        })
+        .unwrap();
+    assert!(matches!(attached, ClientReply::Attached { .. }));
+
+    client
+        .send(ClientRequest::Input {
+            session: spawned.id.clone(),
+            seq: 1,
+            data: b"bridge-udp-ok\n".to_vec(),
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got = Vec::new();
+    while Instant::now() < deadline {
+        if let Ok(Some((_, ClientReply::Output { data, .. }))) = client.recv() {
+            got.extend_from_slice(&data);
+            if String::from_utf8_lossy(&got).contains("bridge-udp-ok") {
+                break;
+            }
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&got).contains("bridge-udp-ok"),
+        "expected echoed marker, got {:?}",
+        String::from_utf8_lossy(&got)
+    );
+
+    assert!(matches!(
+        client
+            .call(ClientRequest::Detach {
+                session: spawned.id.clone(),
+            })
+            .unwrap(),
+        ClientReply::Ok
+    ));
+    assert!(matches!(
+        client
+            .call(ClientRequest::Kill {
+                session: spawned.id.clone(),
+                signal: libc::SIGKILL,
+            })
+            .unwrap(),
+        ClientReply::Ok
+    ));
+    let exit_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(Some((_, ClientReply::Event(SessionEvent::Exited { session, .. })))) =
+            client.recv()
+            && session == spawned.id
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "session did not report Exited"
+        );
+    }
+    assert!(matches!(
+        client
+            .call(ClientRequest::Forget {
+                session: spawned.id,
+            })
+            .unwrap(),
+        ClientReply::Ok
+    ));
+
+    drop(client);
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "bridge exited non-zero: {}\nstderr: {stderr}",
+        output.status
+    );
+    assert!(
+        stderr.contains("[pyttyd] udp connected to 127.0.0.1:"),
+        "expected UDP connection log, got stderr: {stderr}"
+    );
+}

@@ -160,7 +160,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
     let host = inv.host.as_deref();
     match inv.cmd.as_str() {
         "__holder" => cmd_holder(inv.args),
-        "serve" => cmd_serve(),
+        "serve" => cmd_serve(host, opts),
         "spawn" => cmd_spawn(host, opts, inv.args),
         "list" | "ls" => cmd_list(host, opts, inv.args),
         "attach" => cmd_attach(host, opts, inv.args),
@@ -191,6 +191,7 @@ fn print_usage() {
 pyttyd - persistent terminal session daemon
 
 Usage:
+  pyttyd [HOST] serve
   pyttyd [HOST] <command> [args...]
 
 Examples:
@@ -317,7 +318,10 @@ fn cmd_holder(args: Vec<String>) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-fn cmd_serve() -> Result<(), String> {
+fn cmd_serve(host: Option<&str>, opts: RemoteOpts) -> Result<(), String> {
+    if let Some(h) = host {
+        return crate::remote_cli::run_bridge_stdio(h, opts.allow_udp, opts.verbose);
+    }
     let dir = paths::state_dir().map_err(|e| e.to_string())?;
     front::run_serve(dir).map_err(|e| e.to_string())
 }

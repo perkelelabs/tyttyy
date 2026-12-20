@@ -120,6 +120,7 @@ struct UnackedInput {
 #[derive(Default)]
 struct ReliabilityState {
     last_offset: BTreeMap<String, u64>,
+    client_keys: BTreeMap<String, String>,
     unacked_inputs: BTreeMap<String, VecDeque<UnackedInput>>,
 }
 
@@ -136,11 +137,31 @@ pub struct RemoteFront {
     stop: Arc<AtomicBool>,
     reliability: Arc<Mutex<ReliabilityState>>,
     last_keepalive: Mutex<Instant>,
-    rx_thread: Option<thread::JoinHandle<()>>,
+    rx_thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl RemoteFront {
     pub fn connect(host: &str, allow_udp: bool, verbose: bool) -> Result<Self, String> {
+        let (front, _) = Self::connect_inner(host, allow_udp, verbose, None)?;
+        Ok(front)
+    }
+
+    pub fn connect_bridge(
+        host: &str,
+        allow_udp: bool,
+        verbose: bool,
+    ) -> Result<(Self, Receiver<(u64, ClientReply)>), String> {
+        let (tx, rx) = mpsc::channel();
+        let (front, _) = Self::connect_inner(host, allow_udp, verbose, Some(tx))?;
+        Ok((front, rx))
+    }
+
+    fn connect_inner(
+        host: &str,
+        allow_udp: bool,
+        verbose: bool,
+        bridge_tx: Option<Sender<(u64, ClientReply)>>,
+    ) -> Result<(Self, ()), String> {
         let mut cmd = build_transport_command(host)?;
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -192,33 +213,33 @@ impl RemoteFront {
             let p = pending.clone();
             let s = stop.clone();
             let rel = reliability.clone();
-            thread::spawn(move || udp_rx_loop(udp_client, p, events_tx, s, rel))
+            thread::spawn(move || udp_rx_loop(udp_client, p, events_tx, bridge_tx, s, rel))
         } else {
             let p = pending.clone();
             let s = stop.clone();
             let rel = reliability.clone();
-            thread::spawn(move || stdio_rx_loop(reader, p, events_tx, s, rel))
+            thread::spawn(move || stdio_rx_loop(reader, p, events_tx, bridge_tx, s, rel))
         };
 
-        // When UDP is active, we can close SSH stdio stdin immediately? Keep it open while
-        // the CLI runs so SSH exits cleanly when RemoteFront drops (and remote front exits
-        // immediately on DatagramKind::Close).
         let client_key = format!("cli-{}-{}", std::process::id(), crate::paths::now_unix_ms());
 
-        Ok(Self {
-            host: host.to_owned(),
-            client_key,
-            child: Mutex::new(Some(child)),
-            stdin: Mutex::new(Some(writer)),
-            udp,
-            next_req: AtomicU64::new(10),
-            pending,
-            events_rx: Mutex::new(events_rx),
-            stop,
-            reliability,
-            last_keepalive: Mutex::new(Instant::now()),
-            rx_thread: Some(rx_thread),
-        })
+        Ok((
+            Self {
+                host: host.to_owned(),
+                client_key,
+                child: Mutex::new(Some(child)),
+                stdin: Mutex::new(Some(writer)),
+                udp,
+                next_req: AtomicU64::new(10),
+                pending,
+                events_rx: Mutex::new(events_rx),
+                stop,
+                reliability,
+                last_keepalive: Mutex::new(Instant::now()),
+                rx_thread: Mutex::new(Some(rx_thread)),
+            },
+            (),
+        ))
     }
 
     pub fn host(&self) -> &str {
@@ -305,6 +326,16 @@ impl RemoteFront {
         seq: u64,
         data: Vec<u8>,
     ) -> Result<(), String> {
+        self.send_reliable_input_with_id(0, session, seq, data)
+    }
+
+    pub fn send_reliable_input_with_id(
+        &self,
+        req_id: u64,
+        session: &str,
+        seq: u64,
+        data: Vec<u8>,
+    ) -> Result<(), String> {
         let req = ClientRequest::Input {
             session: session.to_owned(),
             seq,
@@ -321,7 +352,7 @@ impl RemoteFront {
                     last_sent: Instant::now(),
                 });
         }
-        self.send(&req)
+        self.send_with_id(req_id, &req)
     }
 
     /// Periodic maintenance for UDP: retransmit unacked inputs, request gap-fill if an
@@ -370,44 +401,58 @@ impl RemoteFront {
             .insert(session.to_owned(), offset);
     }
 
+    pub fn note_client_key(&self, session: &str, client_key: &str) {
+        if !client_key.is_empty() {
+            self.reliability
+                .lock()
+                .client_keys
+                .insert(session.to_owned(), client_key.to_owned());
+        }
+    }
+
     pub fn check_gap_fill(&self, session: &str, offset: u64, chunk_len: usize) {
         if self.udp.is_none() {
             return;
         }
         let expected_start = offset.saturating_sub(chunk_len as u64);
-        let gap_from = {
+        let gap_fill = {
             let mut rel = self.reliability.lock();
             let prev = rel.last_offset.entry(session.to_owned()).or_insert(offset);
             if expected_start > *prev {
                 let missing = *prev;
                 *prev = offset;
-                Some(missing)
+                let client_key = rel
+                    .client_keys
+                    .get(session)
+                    .cloned()
+                    .unwrap_or_else(|| self.client_key.clone());
+                Some((missing, client_key))
             } else {
                 *prev = (*prev).max(offset);
                 None
             }
         };
-        if let Some(from_offset) = gap_from {
+        if let Some((from_offset, client_key)) = gap_fill {
             let _ = self.send(&ClientRequest::Attach {
                 session: session.to_owned(),
                 role: crate::proto::Role::Writer,
                 from_offset,
                 force_writer: false,
                 want_snapshot: false,
-                client_key: self.client_key.clone(),
+                client_key,
             });
         }
     }
-}
 
-impl Drop for RemoteFront {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+    pub fn shutdown(&self) {
+        if self.stop.swap(true, Ordering::Relaxed) {
+            return;
+        }
         if let Some(udp_client) = &self.udp {
             let _ = udp_client.send_kind(DatagramKind::Close, 0, b"bye");
         }
         drop(self.stdin.lock().take());
-        if let Some(handle) = self.rx_thread.take() {
+        if let Some(handle) = self.rx_thread.lock().take() {
             let _ = handle.join();
         }
         if let Some(mut child) = self.child.lock().take() {
@@ -421,6 +466,12 @@ impl Drop for RemoteFront {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+impl Drop for RemoteFront {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -450,7 +501,7 @@ fn build_transport_command(host: &str) -> Result<Command, String> {
         return Err("PYTTYD_TRANSPORT is empty".into());
     }
     let mut cmd = Command::new("ssh");
-    cmd.args([host, "pyttyd", "serve"]);
+    cmd.args(["-T", host, "pyttyd", "serve"]);
     Ok(cmd)
 }
 
@@ -576,6 +627,7 @@ fn handle_incoming(
     reply: ClientReply,
     pending: &Mutex<HashMap<u64, Sender<ClientReply>>>,
     events_tx: &Sender<ClientReply>,
+    bridge_tx: Option<&Sender<(u64, ClientReply)>>,
     reliability: &Mutex<ReliabilityState>,
 ) {
     match &reply {
@@ -594,6 +646,11 @@ fn handle_incoming(
         _ => {}
     }
 
+    if let Some(tx) = bridge_tx {
+        let _ = tx.send((req_id, reply));
+        return;
+    }
+
     if req_id != 0 {
         if let Some(tx) = pending.lock().remove(&req_id) {
             let _ = tx.send(reply);
@@ -607,6 +664,7 @@ fn udp_rx_loop(
     udp_client: Arc<UdpClient>,
     pending: Arc<Mutex<HashMap<u64, Sender<ClientReply>>>>,
     events_tx: Sender<ClientReply>,
+    bridge_tx: Option<Sender<(u64, ClientReply)>>,
     stop: Arc<AtomicBool>,
     reliability: Arc<Mutex<ReliabilityState>>,
 ) {
@@ -639,7 +697,14 @@ fn udp_rx_loop(
                 let tag = frame[0];
                 let req_id = u64::from_le_bytes(frame[1..9].try_into().unwrap());
                 if let Ok(Some(reply)) = ClientReply::decode(tag, &frame[9..]) {
-                    handle_incoming(req_id, reply, &pending, &events_tx, &reliability);
+                    handle_incoming(
+                        req_id,
+                        reply,
+                        &pending,
+                        &events_tx,
+                        bridge_tx.as_ref(),
+                        &reliability,
+                    );
                 }
             }
             DatagramKind::Pong => {}
@@ -652,6 +717,7 @@ fn stdio_rx_loop(
     mut reader: BufReader<ChildStdout>,
     pending: Arc<Mutex<HashMap<u64, Sender<ClientReply>>>>,
     events_tx: Sender<ClientReply>,
+    bridge_tx: Option<Sender<(u64, ClientReply)>>,
     stop: Arc<AtomicBool>,
     reliability: Arc<Mutex<ReliabilityState>>,
 ) {
@@ -660,8 +726,160 @@ fn stdio_rx_loop(
             break;
         };
         if let Ok(Some(reply)) = ClientReply::decode(frame.tag, &frame.body) {
-            handle_incoming(frame.req_id, reply, &pending, &events_tx, &reliability);
+            handle_incoming(
+                frame.req_id,
+                reply,
+                &pending,
+                &events_tx,
+                bridge_tx.as_ref(),
+                &reliability,
+            );
         }
     }
     pending.lock().clear();
+}
+
+/// Run a local stdio Client Protocol v1 bridge backed by a remote `pyttyd serve`
+/// over encrypted UDP (with transparent SSH stdio fallback).
+pub fn run_bridge_stdio(host: &str, allow_udp: bool, verbose: bool) -> Result<(), String> {
+    let (remote, bridge_rx) = RemoteFront::connect_bridge(host, allow_udp, verbose)?;
+    let remote = Arc::new(remote);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stdout = Arc::new(Mutex::new(BufWriter::new(io::stdout())));
+
+    let out_remote = remote.clone();
+    let out_stdout = stdout.clone();
+    let out_stop = stop.clone();
+    let stdout_thread = thread::spawn(move || {
+        while let Ok((req_id, reply)) = bridge_rx.recv() {
+            match &reply {
+                ClientReply::Attached {
+                    session, offset, ..
+                } => {
+                    out_remote.note_attach_offset(session, *offset);
+                }
+                ClientReply::Output {
+                    session,
+                    offset,
+                    data,
+                    ..
+                } => {
+                    out_remote.check_gap_fill(session, *offset, data.len());
+                }
+                _ => {}
+            }
+            let (tag, body) = reply.encode();
+            let mut w = out_stdout.lock();
+            if write_frame(&mut *w, tag, req_id, &body).is_err() {
+                out_stop.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+    });
+
+    let tick_remote = remote.clone();
+    let tick_stop = stop.clone();
+    let ticker_thread = thread::spawn(move || {
+        while !tick_stop.load(Ordering::Relaxed) {
+            tick_remote.tick();
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+
+    let mut stdin = BufReader::new(io::stdin());
+    let send_local_reply = |req_id: u64, reply: ClientReply| {
+        let (tag, body) = reply.encode();
+        let mut w = stdout.lock();
+        write_frame(&mut *w, tag, req_id, &body)
+    };
+
+    while !stop.load(Ordering::Relaxed) {
+        let frame = match read_frame(&mut stdin) {
+            Ok(Some(f)) => f,
+            Ok(None) | Err(_) => break,
+        };
+        let req = match ClientRequest::decode(frame.tag, &frame.body) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                if send_local_reply(frame.req_id, ClientReply::Failed("unknown request".into()))
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+            Err(err) => {
+                if send_local_reply(frame.req_id, ClientReply::Failed(err.to_string())).is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        match req {
+            ClientRequest::Hello { major, .. } => {
+                if major != PROTOCOL_MAJOR {
+                    let _ = send_local_reply(
+                        frame.req_id,
+                        ClientReply::Failed(format!("unsupported major version {major}")),
+                    );
+                    break;
+                }
+                if send_local_reply(
+                    frame.req_id,
+                    ClientReply::Hello {
+                        major: PROTOCOL_MAJOR,
+                        minor: PROTOCOL_MINOR,
+                    },
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+            ClientRequest::OpenUdp { .. } => {
+                if send_local_reply(
+                    frame.req_id,
+                    ClientReply::Failed("bridge already manages UDP".into()),
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+            ClientRequest::Attach {
+                ref session,
+                ref client_key,
+                ..
+            } => {
+                remote.note_client_key(session, client_key);
+                if remote.send_with_id(frame.req_id, &req).is_err() {
+                    break;
+                }
+            }
+            ClientRequest::Input {
+                ref session,
+                seq,
+                ref data,
+            } => {
+                if remote
+                    .send_reliable_input_with_id(frame.req_id, session, seq, data.clone())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            other => {
+                if remote.send_with_id(frame.req_id, &other).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    remote.shutdown();
+    let _ = ticker_thread.join();
+    let _ = stdout_thread.join();
+    Ok(())
 }
