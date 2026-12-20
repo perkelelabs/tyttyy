@@ -446,7 +446,33 @@ fn spawn_child(
         }
         let mut actions = actions.assume_init();
 
-        libc::posix_spawnattr_setflags(&mut attrs, libc::POSIX_SPAWN_SETSID as libc::c_short);
+        let mut sigmask: MaybeUninit<libc::sigset_t> = MaybeUninit::uninit();
+        libc::sigemptyset(sigmask.as_mut_ptr());
+        let sigmask = sigmask.assume_init();
+        let mut sigdefault: MaybeUninit<libc::sigset_t> = MaybeUninit::uninit();
+        libc::sigemptyset(sigdefault.as_mut_ptr());
+        for sig in [
+            libc::SIGHUP,
+            libc::SIGINT,
+            libc::SIGQUIT,
+            libc::SIGPIPE,
+            libc::SIGTERM,
+            libc::SIGTSTP,
+            libc::SIGTTIN,
+            libc::SIGTTOU,
+        ] {
+            libc::sigaddset(sigdefault.as_mut_ptr(), sig);
+        }
+        let sigdefault = sigdefault.assume_init();
+
+        libc::posix_spawnattr_setsigmask(&mut attrs, &sigmask);
+        libc::posix_spawnattr_setsigdefault(&mut attrs, &sigdefault);
+        libc::posix_spawnattr_setflags(
+            &mut attrs,
+            libc::POSIX_SPAWN_SETSID
+                | libc::POSIX_SPAWN_SETSIGDEF as libc::c_short
+                | libc::POSIX_SPAWN_SETSIGMASK as libc::c_short,
+        );
         libc::posix_spawn_file_actions_addopen(
             &mut actions,
             0,
@@ -488,6 +514,15 @@ fn spawn_child(
         }
         if pid == 0 {
             libc::setsid();
+            for sig in [
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGPIPE,
+                libc::SIGTERM,
+            ] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
             let fd = libc::open(slave_path.as_ptr(), libc::O_RDWR);
             if fd < 0 {
                 libc::_exit(126);

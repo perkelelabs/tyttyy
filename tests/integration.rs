@@ -1637,3 +1637,78 @@ fn remote_serve_bridge_over_udp() {
         "expected UDP connection log, got stderr: {stderr}"
     );
 }
+
+#[test]
+fn sighup_terminates_child_process() {
+    let dir = TestDir::new("sighup");
+    let srv = ServeProc::start(&dir.path, &[]);
+
+    let spawned = match srv
+        .client
+        .call(ClientRequest::Spawn {
+            name: Some("hup-test".into()),
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf 'READY\\n'; sleep 30".into(),
+            ],
+            cwd: None,
+            env: Vec::new(),
+            size: PtySize::default(),
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        ClientReply::Spawned(s) => s,
+        other => panic!("unexpected spawn reply: {other:?}"),
+    };
+
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let ClientReply::History { data, .. } = srv
+            .client
+            .call(ClientRequest::History {
+                session: spawned.id.clone(),
+                vt: false,
+            })
+            .unwrap()
+            && String::from_utf8_lossy(&data).contains("READY")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "did not observe READY from child"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let kill_reply = srv
+        .client
+        .call(ClientRequest::Kill {
+            session: spawned.id.clone(),
+            signal: libc::SIGHUP,
+        })
+        .unwrap();
+    assert!(
+        matches!(kill_reply, ClientReply::Ok),
+        "unexpected Kill reply: {kill_reply:?}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let ClientReply::Sessions(list) = srv.client.call(ClientRequest::Sessions).unwrap()
+            && list
+                .iter()
+                .any(|s| s.id == spawned.id && matches!(s.state, SessionLifecycle::Exited(_)))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "session {} did not exit on SIGHUP",
+            spawned.id
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+}

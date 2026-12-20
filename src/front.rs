@@ -495,22 +495,39 @@ fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequ
             ) {
                 Ok(id) => {
                     let path = paths::socket_path(&shared.state_dir, &id);
-                    let summary = holder::query_holder_info(&path);
-                    if let Ok(summary) = summary {
-                        shared.known_sessions.lock().insert(summary.id.clone());
-                        if shared.subscribed_mask.load(Ordering::Relaxed) != 0 {
-                            let _ = shared.connect_socket(&path);
-                            let ev = SessionEvent::Created(summary.clone());
-                            if shared.event_enabled(&ev) {
-                                shared.send_client(0, ClientReply::Event(ev));
-                            }
+                    let mut summary = Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "holder socket not queried",
+                    ));
+                    for attempt in 0..5 {
+                        summary = holder::query_holder_info(&path);
+                        if summary.is_ok() {
+                            break;
                         }
-                        shared.send_client(req_id, ClientReply::Spawned(summary));
-                    } else {
-                        shared.send_client(
-                            req_id,
-                            ClientReply::Failed("spawned holder did not answer info".into()),
-                        );
+                        if attempt < 4 {
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                    }
+                    match summary {
+                        Ok(summary) => {
+                            shared.known_sessions.lock().insert(summary.id.clone());
+                            if shared.subscribed_mask.load(Ordering::Relaxed) != 0 {
+                                let _ = shared.connect_socket(&path);
+                                let ev = SessionEvent::Created(summary.clone());
+                                if shared.event_enabled(&ev) {
+                                    shared.send_client(0, ClientReply::Event(ev));
+                                }
+                            }
+                            shared.send_client(req_id, ClientReply::Spawned(summary));
+                        }
+                        Err(err) => {
+                            shared.send_client(
+                                req_id,
+                                ClientReply::Failed(format!(
+                                    "spawned holder did not answer info: {err}"
+                                )),
+                            );
+                        }
                     }
                 }
                 Err(err) => shared.send_client(req_id, ClientReply::Failed(err.to_string())),
