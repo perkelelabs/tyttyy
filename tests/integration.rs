@@ -1,4 +1,4 @@
-//! End-to-end integration tests for `pyttyd` (holder + front + CLI).
+//! End-to-end integration tests for `tyttyy` (holder + front + CLI).
 
 use std::io::{BufReader, BufWriter};
 use std::net::UdpSocket;
@@ -9,18 +9,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pyttyd::front::{self, FrontClient};
-use pyttyd::holder;
-use pyttyd::osc::{ProgramState, ProgramStatusReport};
-use pyttyd::proto::{
+use tyttyy::front::{self, FrontClient};
+use tyttyy::holder;
+use tyttyy::osc::{ProgramState, ProgramStatusReport};
+use tyttyy::proto::{
     ClientReply, ClientRequest, EVENT_ALL, HolderReply, HolderRequest, PROTOCOL_MAJOR,
     PROTOCOL_MINOR, PtySize, Role, SessionEvent, SessionLifecycle, read_frame, write_frame,
 };
-use pyttyd::udp::{
+use tyttyy::udp::{
     self, DIR_CLIENT_TO_SERVER, DIR_SERVER_TO_CLIENT, DatagramKind, Reassembler, ReplayWindow,
     UdpSender,
 };
-use pyttyd::vt::HolderVt;
+use tyttyy::vt::HolderVt;
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -44,7 +44,7 @@ impl Drop for TestDir {
     fn drop(&mut self) {
         if let Ok(sessions) = front::list_sessions(&self.path) {
             for s in sessions {
-                let sock = pyttyd::paths::socket_path(&self.path, &s.id);
+                let sock = tyttyy::paths::socket_path(&self.path, &s.id);
                 let _ = front::call_holder(
                     &sock,
                     HolderRequest::Kill {
@@ -78,7 +78,7 @@ impl Drop for TestDir {
 }
 
 fn bin_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_pyttyd"))
+    PathBuf::from(env!("CARGO_BIN_EXE_tyttyy"))
 }
 
 struct ServeProc {
@@ -90,7 +90,7 @@ impl ServeProc {
     fn start(state_dir: &Path, extra_env: &[(&str, &str)]) -> Self {
         let mut cmd = Command::new(bin_path());
         cmd.arg("serve")
-            .env("PYTTYD_STATE_DIR", state_dir)
+            .env("TYTTYY_STATE_DIR", state_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -556,11 +556,11 @@ fn status_events_and_wait_cli() {
         ClientReply::Ok
     ));
 
-    // Start `pyttyd wait agent --state done --timeout 5` in a thread.
+    // Start `tyttyy wait agent --state done --timeout 5` in a thread.
     let dir_path = dir.path.clone();
     let waiter = thread::spawn(move || {
         Command::new(bin_path())
-            .env("PYTTYD_STATE_DIR", &dir_path)
+            .env("TYTTYY_STATE_DIR", &dir_path)
             .args(["wait", "agent", "--state", "done", "--timeout", "5"])
             .status()
             .unwrap()
@@ -569,7 +569,7 @@ fn status_events_and_wait_cli() {
     thread::sleep(Duration::from_millis(150));
 
     let report_status = Command::new(bin_path())
-        .env("PYTTYD_STATE_DIR", &dir.path)
+        .env("TYTTYY_STATE_DIR", &dir.path)
         .args([
             "report",
             "--session",
@@ -586,7 +586,7 @@ fn status_events_and_wait_cli() {
     assert!(report_status.success());
 
     let wait_res = waiter.join().unwrap();
-    assert!(wait_res.success(), "pyttyd wait failed");
+    assert!(wait_res.success(), "tyttyy wait failed");
 
     // Subscriber must receive StatusChanged(done).
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -629,7 +629,7 @@ fn status_events_and_wait_cli() {
 #[test]
 fn slow_client_triggers_resync_without_stalling_pty() {
     let dir = TestDir::new("rsyn");
-    let srv = ServeProc::start(&dir.path, &[("PYTTYD_RING_BYTES", "65536")]);
+    let srv = ServeProc::start(&dir.path, &[("TYTTYY_RING_BYTES", "65536")]);
 
     let id = match srv
         .client
@@ -654,7 +654,7 @@ fn slow_client_triggers_resync_without_stalling_pty() {
 
     // Attach a direct holder viewer socket and confirm Attached before triggering the flood,
     // then stop reading so its outbound queue overflows.
-    let sock = pyttyd::paths::socket_path(&dir.path, &id);
+    let sock = tyttyy::paths::socket_path(&dir.path, &id);
     let (stream, _) = holder::connect_holder(&sock).unwrap();
     let mut w = BufWriter::new(stream.try_clone().unwrap());
     let (tag, body) = HolderRequest::Attach {
@@ -783,7 +783,7 @@ fn throughput_and_echo_latency_smoke() {
     assert!(!samples.is_empty());
     let median = samples[samples.len() / 2];
     eprintln!(
-        "pyttyd echo RTT median={:?} samples={}",
+        "tyttyy echo RTT median={:?} samples={}",
         median,
         samples.len()
     );
@@ -892,13 +892,13 @@ fn reconnect_persistent_client_key_dedup() {
 #[test]
 fn live_binary_upgrade_keeps_old_holder_alive() {
     let dir = TestDir::new("upgr");
-    let v1_bin = dir.path.join("pyttyd-v1");
-    let v2_bin = dir.path.join("pyttyd-v2");
+    let v1_bin = dir.path.join("tyttyy-v1");
+    let v2_bin = dir.path.join("tyttyy-v2");
     std::fs::copy(bin_path(), &v1_bin).unwrap();
     std::fs::copy(bin_path(), &v2_bin).unwrap();
 
     let out1 = Command::new(&v1_bin)
-        .env("PYTTYD_STATE_DIR", &dir.path)
+        .env("TYTTYY_STATE_DIR", &dir.path)
         .args([
             "spawn",
             "--name",
@@ -914,7 +914,7 @@ fn live_binary_upgrade_keeps_old_holder_alive() {
     let id1 = String::from_utf8_lossy(&out1.stdout).trim().to_owned();
 
     let out2 = Command::new(&v2_bin)
-        .env("PYTTYD_STATE_DIR", &dir.path)
+        .env("TYTTYY_STATE_DIR", &dir.path)
         .args([
             "spawn",
             "--name",
@@ -931,7 +931,7 @@ fn live_binary_upgrade_keeps_old_holder_alive() {
 
     // v2 lists both old and new holders cleanly.
     let list = Command::new(&v2_bin)
-        .env("PYTTYD_STATE_DIR", &dir.path)
+        .env("TYTTYY_STATE_DIR", &dir.path)
         .args(["list", "--json"])
         .output()
         .unwrap();
@@ -949,14 +949,14 @@ fn interactive_attach_over_real_pty() {
 
     let dir = TestDir::new("attp");
     let id_out = Command::new(bin_path())
-        .env("PYTTYD_STATE_DIR", &dir.path)
+        .env("TYTTYY_STATE_DIR", &dir.path)
         .args(["spawn", "--name", "tty", "--", "/bin/sh", "-c", "cat"])
         .output()
         .unwrap();
     assert!(id_out.status.success());
     let id = String::from_utf8_lossy(&id_out.stdout).trim().to_owned();
 
-    // Open a real PTY pair for `pyttyd attach`.
+    // Open a real PTY pair for `tyttyy attach`.
     let master = rustix::pty::openpt(
         rustix::pty::OpenptFlags::RDWR
             | rustix::pty::OpenptFlags::NOCTTY
@@ -984,7 +984,7 @@ fn interactive_attach_over_real_pty() {
     rustix::termios::tcsetwinsize(&master, ws).unwrap();
 
     let mut child = Command::new(bin_path())
-        .env("PYTTYD_STATE_DIR", &dir.path)
+        .env("TYTTYY_STATE_DIR", &dir.path)
         .args(["attach", "tty"])
         .stdin(Stdio::from(slave_in))
         .stdout(Stdio::from(slave_out))
@@ -995,7 +995,7 @@ fn interactive_attach_over_real_pty() {
     let master_fd = master.as_raw_fd();
     let mut master_file = unsafe { std::fs::File::from_raw_fd(master_fd) };
     std::mem::forget(master);
-    pyttyd::pty::set_nonblocking(&master_file).unwrap();
+    tyttyy::pty::set_nonblocking(&master_file).unwrap();
 
     thread::sleep(Duration::from_millis(150));
     master_file.write_all(b"REAL_PTY_OK\r").unwrap();
@@ -1022,18 +1022,18 @@ fn interactive_attach_over_real_pty() {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         if let Some(st) = child.try_wait().unwrap() {
-            assert!(st.success(), "pyttyd attach exited non-zero: {st}");
+            assert!(st.success(), "tyttyy attach exited non-zero: {st}");
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "pyttyd attach did not detach on Ctrl+P, Ctrl+Q"
+            "tyttyy attach did not detach on Ctrl+P, Ctrl+Q"
         );
         thread::sleep(Duration::from_millis(20));
     }
 
     // Session must still be running after detach!
-    let info = holder::query_holder_info(&pyttyd::paths::socket_path(&dir.path, &id)).unwrap();
+    let info = holder::query_holder_info(&tyttyy::paths::socket_path(&dir.path, &id)).unwrap();
     assert!(matches!(info.state, SessionLifecycle::Running));
     assert!(!info.has_writer);
 }
@@ -1045,7 +1045,7 @@ fn interactive_attach_exits_when_child_exits() {
 
     let dir = TestDir::new("attx");
     let id_out = Command::new(bin_path())
-        .env("PYTTYD_STATE_DIR", &dir.path)
+        .env("TYTTYY_STATE_DIR", &dir.path)
         .args(["spawn", "--name", "ctrld", "--", "/bin/sh", "-c", "cat"])
         .output()
         .unwrap();
@@ -1070,7 +1070,7 @@ fn interactive_attach_exits_when_child_exits() {
     let slave_err = slave_in.try_clone().unwrap();
 
     let mut child = Command::new(bin_path())
-        .env("PYTTYD_STATE_DIR", &dir.path)
+        .env("TYTTYY_STATE_DIR", &dir.path)
         .args(["attach", "ctrld"])
         .stdin(Stdio::from(slave_in))
         .stdout(Stdio::from(slave_out))
@@ -1081,7 +1081,7 @@ fn interactive_attach_exits_when_child_exits() {
     let master_fd = master.as_raw_fd();
     let mut master_file = unsafe { std::fs::File::from_raw_fd(master_fd) };
     std::mem::forget(master);
-    pyttyd::pty::set_nonblocking(&master_file).unwrap();
+    tyttyy::pty::set_nonblocking(&master_file).unwrap();
 
     thread::sleep(Duration::from_millis(150));
     // Send Ctrl+D (EOF) so `cat` exits.
@@ -1091,17 +1091,17 @@ fn interactive_attach_exits_when_child_exits() {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         if let Some(st) = child.try_wait().unwrap() {
-            assert!(st.success(), "pyttyd attach exited non-zero: {st}");
+            assert!(st.success(), "tyttyy attach exited non-zero: {st}");
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "pyttyd attach did not exit after child exited on Ctrl+D"
+            "tyttyy attach did not exit after child exited on Ctrl+D"
         );
         thread::sleep(Duration::from_millis(20));
     }
 
-    let info = holder::query_holder_info(&pyttyd::paths::socket_path(&dir.path, &id)).unwrap();
+    let info = holder::query_holder_info(&tyttyy::paths::socket_path(&dir.path, &id)).unwrap();
     assert!(matches!(info.state, SessionLifecycle::Exited(_)));
 }
 
@@ -1338,7 +1338,7 @@ fn bulk_throughput_benchmark() {
     );
     let mib_per_s = (received as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
     eprintln!(
-        "pyttyd bulk throughput: {:.1} MiB/s ({} bytes in {:?}, resyncs={})",
+        "tyttyy bulk throughput: {:.1} MiB/s ({} bytes in {:?}, resyncs={})",
         mib_per_s, received, elapsed, resyncs
     );
 }
@@ -1350,9 +1350,9 @@ fn remote_cli_verbs_over_udp() {
     let transport = format!("{} serve", bin.display());
 
     let spawn = Command::new(&bin)
-        .env("PYTTYD_STATE_DIR", &dir.path)
-        .env("PYTTYD_TRANSPORT", &transport)
-        .env("PYTTYD_UDP_HOST", "127.0.0.1")
+        .env("TYTTYY_STATE_DIR", &dir.path)
+        .env("TYTTYY_TRANSPORT", &transport)
+        .env("TYTTYY_UDP_HOST", "127.0.0.1")
         .args([
             "-v",
             "127.0.0.1",
@@ -1378,9 +1378,9 @@ fn remote_cli_verbs_over_udp() {
     );
 
     let list = Command::new(&bin)
-        .env("PYTTYD_STATE_DIR", &dir.path)
-        .env("PYTTYD_TRANSPORT", &transport)
-        .env("PYTTYD_UDP_HOST", "127.0.0.1")
+        .env("TYTTYY_STATE_DIR", &dir.path)
+        .env("TYTTYY_TRANSPORT", &transport)
+        .env("TYTTYY_UDP_HOST", "127.0.0.1")
         .args(["127.0.0.1", "list", "--json"])
         .output()
         .unwrap();
@@ -1389,9 +1389,9 @@ fn remote_cli_verbs_over_udp() {
     assert!(json.contains("\"rtest\""), "json={json}");
 
     let send = Command::new(&bin)
-        .env("PYTTYD_STATE_DIR", &dir.path)
-        .env("PYTTYD_TRANSPORT", &transport)
-        .env("PYTTYD_UDP_HOST", "127.0.0.1")
+        .env("TYTTYY_STATE_DIR", &dir.path)
+        .env("TYTTYY_TRANSPORT", &transport)
+        .env("TYTTYY_UDP_HOST", "127.0.0.1")
         .args(["127.0.0.1", "send", "rtest", "--enter", "CLI_UDP_OK"])
         .status()
         .unwrap();
@@ -1400,9 +1400,9 @@ fn remote_cli_verbs_over_udp() {
     thread::sleep(Duration::from_millis(100));
 
     let hist = Command::new(&bin)
-        .env("PYTTYD_STATE_DIR", &dir.path)
-        .env("PYTTYD_TRANSPORT", &transport)
-        .env("PYTTYD_UDP_HOST", "127.0.0.1")
+        .env("TYTTYY_STATE_DIR", &dir.path)
+        .env("TYTTYY_TRANSPORT", &transport)
+        .env("TYTTYY_UDP_HOST", "127.0.0.1")
         .args(["127.0.0.1", "history", "rtest"])
         .output()
         .unwrap();
@@ -1414,9 +1414,9 @@ fn remote_cli_verbs_over_udp() {
     );
 
     let kill = Command::new(&bin)
-        .env("PYTTYD_STATE_DIR", &dir.path)
-        .env("PYTTYD_TRANSPORT", &transport)
-        .env("PYTTYD_UDP_HOST", "127.0.0.1")
+        .env("TYTTYY_STATE_DIR", &dir.path)
+        .env("TYTTYY_TRANSPORT", &transport)
+        .env("TYTTYY_UDP_HOST", "127.0.0.1")
         .args(["127.0.0.1", "kill", "--forget", "rtest"])
         .status()
         .unwrap();
@@ -1428,8 +1428,8 @@ fn udp_survives_stdio_eof_and_exits_on_close() {
     let dir = TestDir::new("ueof");
     let mut cmd = Command::new(bin_path());
     cmd.arg("serve")
-        .env("PYTTYD_STATE_DIR", &dir.path)
-        .env("PYTTYD_UDP_IDLE_SECS", "30")
+        .env("TYTTYY_STATE_DIR", &dir.path)
+        .env("TYTTYY_UDP_IDLE_SECS", "30")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
@@ -1508,9 +1508,9 @@ fn remote_serve_bridge_over_udp() {
     let transport = format!("{} serve", bin.display());
     let mut child = Command::new(&bin)
         .args(["-v", "127.0.0.1", "serve"])
-        .env("PYTTYD_STATE_DIR", &dir.path)
-        .env("PYTTYD_TRANSPORT", &transport)
-        .env("PYTTYD_UDP_HOST", "127.0.0.1")
+        .env("TYTTYY_STATE_DIR", &dir.path)
+        .env("TYTTYY_TRANSPORT", &transport)
+        .env("TYTTYY_UDP_HOST", "127.0.0.1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1633,7 +1633,7 @@ fn remote_serve_bridge_over_udp() {
         output.status
     );
     assert!(
-        stderr.contains("[pyttyd] udp connected to 127.0.0.1:"),
+        stderr.contains("[tyttyy] udp connected to 127.0.0.1:"),
         "expected UDP connection log, got stderr: {stderr}"
     );
 }
@@ -1724,7 +1724,7 @@ fn rapid_spawn_while_subscribed_and_listing() {
     let sub_reply = srv
         .client
         .call(ClientRequest::Subscribe {
-            events: pyttyd::proto::EVENT_ALL,
+            events: tyttyy::proto::EVENT_ALL,
         })
         .unwrap();
     assert!(matches!(sub_reply, ClientReply::Ok));
@@ -1769,7 +1769,7 @@ fn rapid_spawn_while_subscribed_and_listing() {
             listed.iter().any(|s| &s.id == id),
             "session {id} missing from Sessions reply"
         );
-        let sock = pyttyd::paths::socket_path(&dir.path, id);
+        let sock = tyttyy::paths::socket_path(&dir.path, id);
         assert!(sock.exists(), "socket missing for session {id}: {sock:?}");
     }
 }

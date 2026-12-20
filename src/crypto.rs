@@ -1,4 +1,4 @@
-//! Pure-Rust RFC 8439 ChaCha20-Poly1305 AEAD for the `pyttyd` UDP transport.
+//! Pure-Rust RFC 8439 ChaCha20-Poly1305 AEAD for the `tyttyy` UDP transport.
 //!
 //! Zero external crypto dependencies; keeps the binary minimal and self-contained.
 

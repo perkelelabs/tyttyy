@@ -1,4 +1,4 @@
-# Static musl builder for pyttyd (extends localhost/pytty-linux:dev which ships Zig 0.16).
+# Static musl builder for tyttyy (extends localhost/pytty-linux:dev which ships Zig 0.16).
 FROM localhost/pytty-linux:dev
 
 RUN rustup target add x86_64-unknown-linux-musl

@@ -13,21 +13,21 @@ use crate::proto::SessionSummary;
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Resolve the pyttyd state directory:
-/// 1. `PYTTYD_STATE_DIR`
-/// 2. `$XDG_STATE_HOME/pyttyd`
-/// 3. `$HOME/.local/state/pyttyd`
+/// Resolve the tyttyy state directory:
+/// 1. `TYTTYY_STATE_DIR`
+/// 2. `$XDG_STATE_HOME/tyttyy`
+/// 3. `$HOME/.local/state/tyttyy`
 pub fn state_dir() -> io::Result<PathBuf> {
-    if let Some(dir) = env::var_os("PYTTYD_STATE_DIR").filter(|v| !v.is_empty()) {
+    if let Some(dir) = env::var_os("TYTTYY_STATE_DIR").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(dir));
     }
     if let Some(xdg) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(xdg).join("pyttyd"));
+        return Ok(PathBuf::from(xdg).join("tyttyy"));
     }
     let home = env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
-    Ok(PathBuf::from(home).join(".local/state/pyttyd"))
+    Ok(PathBuf::from(home).join(".local/state/tyttyy"))
 }
 
 pub fn sessions_dir(state_dir: &Path) -> PathBuf {
@@ -154,17 +154,17 @@ pub fn resolve_session_id<'a>(
     }
 }
 
-/// Parse holder retention time in seconds (`PYTTYD_RETENTION_SECS` override, default 24 h).
+/// Parse holder retention time in seconds (`TYTTYY_RETENTION_SECS` override, default 24 h).
 pub fn retention_secs() -> u64 {
-    env::var("PYTTYD_RETENTION_SECS")
+    env::var("TYTTYY_RETENTION_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(24 * 60 * 60)
 }
 
-/// Parse holder ring buffer capacity in bytes (`PYTTYD_RING_BYTES` override, default 4 MiB).
+/// Parse holder ring buffer capacity in bytes (`TYTTYY_RING_BYTES` override, default 4 MiB).
 pub fn ring_bytes() -> usize {
-    env::var("PYTTYD_RING_BYTES")
+    env::var("TYTTYY_RING_BYTES")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n >= 64)

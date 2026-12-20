@@ -1,4 +1,4 @@
-//! `pyttyd`: persistent headless terminal session daemon (holder + front).
+//! `tyttyy`: persistent headless terminal session daemon (holder + front).
 
 pub mod cli;
 pub mod crypto;

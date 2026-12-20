@@ -1,4 +1,4 @@
-//! Command-line interface for the single `pyttyd` binary.
+//! Command-line interface for the single `tyttyy` binary.
 
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::fd::{AsFd, RawFd};
@@ -117,19 +117,19 @@ fn parse_invocation(args: Vec<String>) -> Result<Option<ParsedInvocation>, Strin
 
     if first.starts_with('-') {
         return Err(format!(
-            "unknown subcommand '{first}' (run `pyttyd --help`)"
+            "unknown subcommand '{first}' (run `tyttyy --help`)"
         ));
     }
 
-    // Positional host syntax: `pyttyd localhost list`, `pyttyd user@server attach dev`.
+    // Positional host syntax: `tyttyy localhost list`, `tyttyy user@server attach dev`.
     let Some(cmd) = iter.next() else {
         return Err(format!(
-            "missing command for host '{first}' (try `pyttyd {first} list`)"
+            "missing command for host '{first}' (try `tyttyy {first} list`)"
         ));
     };
     if !is_known_verb(&cmd) {
         return Err(format!(
-            "unknown command '{cmd}' for host '{first}' (run `pyttyd --help`)"
+            "unknown command '{cmd}' for host '{first}' (run `tyttyy --help`)"
         ));
     }
     let host = (!is_local_host(&first)).then_some(first);
@@ -176,11 +176,11 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "-V" | "--version" | "version" => {
-            println!("pyttyd {}", env!("CARGO_PKG_VERSION"));
+            println!("tyttyy {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         other => Err(format!(
-            "unknown subcommand '{other}' (run `pyttyd --help`)"
+            "unknown subcommand '{other}' (run `tyttyy --help`)"
         )),
     }
 }
@@ -188,18 +188,18 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
 fn print_usage() {
     eprintln!(
         "\
-pyttyd - persistent terminal session daemon
+tyttyy - persistent terminal session daemon
 
 Usage:
-  pyttyd [HOST] serve
-  pyttyd [HOST] <command> [args...]
+  tyttyy [HOST] serve
+  tyttyy [HOST] <command> [args...]
 
 Examples:
-  pyttyd localhost list
-  pyttyd user@server spawn --name dev --attach
-  pyttyd user@server list
-  pyttyd user@server attach dev
-  pyttyd attach user@server/dev
+  tyttyy localhost list
+  tyttyy user@server spawn --name dev --attach
+  tyttyy user@server list
+  tyttyy user@server attach dev
+  tyttyy attach user@server/dev
 
 Commands:
   spawn [--name NAME] [--cwd DIR] [--tag K=V]... [--rows N] [--cols N] [--attach|-a] [-- CMD [ARGS...]]
@@ -630,7 +630,7 @@ fn cmd_attach(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result
         i += 1;
     }
 
-    let raw_target = target.ok_or("usage: pyttyd [HOST] attach <id-or-name>")?;
+    let raw_target = target.ok_or("usage: tyttyy [HOST] attach <id-or-name>")?;
     let (eff_host, session_target) = resolve_host_and_target(host, &raw_target);
     if let Some(h) = eff_host {
         let remote = RemoteFront::connect(&h, opts.allow_udp, opts.verbose)?;
@@ -1029,7 +1029,7 @@ fn cmd_kill(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(
     }
 
     let raw_target =
-        target.ok_or("usage: pyttyd [HOST] kill [--signal SIG] [--forget] <id-or-name>")?;
+        target.ok_or("usage: tyttyy [HOST] kill [--signal SIG] [--forget] <id-or-name>")?;
     let (eff_host, session_target) = resolve_host_and_target(host, &raw_target);
     if let Some(h) = eff_host {
         let remote = RemoteFront::connect(&h, opts.allow_udp, opts.verbose)?;
@@ -1104,7 +1104,7 @@ fn cmd_kill(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(
 fn cmd_forget(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(), String> {
     let raw_target = args
         .first()
-        .ok_or("usage: pyttyd [HOST] forget <id-or-name>")?;
+        .ok_or("usage: tyttyy [HOST] forget <id-or-name>")?;
     let (eff_host, session_target) = resolve_host_and_target(host, raw_target);
     if let Some(h) = eff_host {
         let remote = RemoteFront::connect(&h, opts.allow_udp, opts.verbose)?;
@@ -1139,7 +1139,7 @@ fn cmd_send(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(
             parts.push(arg);
         }
     }
-    let raw_target = target.ok_or("usage: pyttyd [HOST] send <id-or-name> [--enter] <text...>")?;
+    let raw_target = target.ok_or("usage: tyttyy [HOST] send <id-or-name> [--enter] <text...>")?;
     let mut text = parts.join(" ");
     if enter {
         text.push('\r');
@@ -1235,7 +1235,7 @@ fn cmd_wait(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(
     }
 
     let raw_target = target.ok_or(
-        "usage: pyttyd [HOST] wait <id-or-name> [--state done|idle|blocked|error|exited] [--timeout SECS]",
+        "usage: tyttyy [HOST] wait <id-or-name> [--state done|idle|blocked|error|exited] [--timeout SECS]",
     )?;
     let (eff_host, session_target) = resolve_host_and_target(host, &raw_target);
     if let Some(h) = eff_host {
@@ -1348,7 +1348,7 @@ fn cmd_history(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Resul
     let raw_target = args
         .iter()
         .find(|a| !a.starts_with('-'))
-        .ok_or("usage: pyttyd [HOST] history <id-or-name> [--vt]")?;
+        .ok_or("usage: tyttyy [HOST] history <id-or-name> [--vt]")?;
     let (eff_host, session_target) = resolve_host_and_target(host, raw_target);
     let data = if let Some(h) = eff_host {
         let remote = RemoteFront::connect(&h, opts.allow_udp, opts.verbose)?;
@@ -1397,7 +1397,7 @@ fn cmd_tail(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(
         i += 1;
     }
     let raw_target =
-        target.ok_or("usage: pyttyd [HOST] tail <id-or-name> [--follow|-f] [--bytes N]")?;
+        target.ok_or("usage: tyttyy [HOST] tail <id-or-name> [--follow|-f] [--bytes N]")?;
     let (eff_host, session_target) = resolve_host_and_target(host, &raw_target);
     if let Some(h) = eff_host {
         let remote = RemoteFront::connect(&h, opts.allow_udp, opts.verbose)?;
@@ -1523,7 +1523,7 @@ fn cmd_tail(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(
 }
 
 fn cmd_report(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(), String> {
-    let mut session = std::env::var("PYTTYD_SESSION").ok();
+    let mut session = std::env::var("TYTTYY_SESSION").ok();
     let mut state = None;
     let mut kind = None;
     let mut progress = None;
@@ -1574,7 +1574,7 @@ fn cmd_report(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result
         i += 1;
     }
 
-    let raw_session = session.ok_or("missing --session (and PYTTYD_SESSION is unset)")?;
+    let raw_session = session.ok_or("missing --session (and TYTTYY_SESSION is unset)")?;
     let state = state.ok_or("missing --state")?;
     let report = ProgramStatusReport::new(
         None,

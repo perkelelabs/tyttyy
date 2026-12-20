@@ -1,6 +1,6 @@
-# pyttyd plan
+# tyttyy plan
 
-pyttyd owns terminals and the programs in them on each machine, so that any client can
+tyttyy owns terminals and the programs in them on each machine, so that any client can
 start a program on any machine and attach to it later. pytty is its first client, not a
 part of it. All machines are in one tailnet and reach each other with ssh.
 
@@ -10,26 +10,26 @@ Status: draft, 2026-12-19. Read from pytty commit 827d247.
 
 These are settled. Each one that is hard to reverse needs an ADR (see "ADRs to write").
 
-1. **Separate software.** pyttyd has its own repository and one static binary, `pyttyd`.
-   pytty bundles the same binary. pyttyd runs on every machine, pytty only on the user's
+1. **Separate software.** tyttyy has its own repository and one static binary, `tyttyy`.
+   pytty bundles the same binary. tyttyy runs on every machine, pytty only on the user's
    own machine.
 2. **Two tiers.** A *holder* per session owns one PTY and one program. A *front* per
    client connection speaks the client protocol and joins the holders of the machine into
    one connection. The holder is small and changes seldom. All code that changes fast
    (network, UDP, events) is in the front, which may crash or be replaced at any time.
-3. **Verbs, one command.** `pyttyd spawn` starts a holder and its program. `pyttyd serve`
+3. **Verbs, one command.** `tyttyy spawn` starts a holder and its program. `tyttyy serve`
    is the front. The other verbs are the command line: `list`, `attach`, `kill`, `send`,
    `wait`, `history`, `tail`, `report`. There is no second binary.
 4. **One data path.** The holder always reads the PTY, and every client gets a byte
    stream, the pytty of the same machine too. The handoff of the PTY master descriptor
    (`SCM_RIGHTS`) goes away, because a client that holds the descriptor is the only one
    that sees the output, and then no other machine can attach.
-5. **Local is not a special case.** pytty starts `pyttyd serve` on its own machine without
+5. **Local is not a special case.** pytty starts `tyttyy serve` on its own machine without
    ssh. A remote machine is the same command behind a transport command, by default
-   `ssh <host> pyttyd serve`. The transport command is a setting.
+   `ssh <host> tyttyy serve`. The transport command is a setting.
 6. **Like mosh, not mosh.** mosh runs its own emulator on the remote side and syncs only
    the visible screen, so scrollback, images, shell integration and status reports would
-   not arrive. pyttyd sends the byte stream and hides latency with three mechanisms:
+   not arrive. tyttyy sends the byte stream and hides latency with three mechanisms:
    predictive echo in the client, resync with a snapshot when a client is behind, and a
    UDP transport.
 7. **The snapshot is terminal output.** On attach and on resync the holder writes the
@@ -38,16 +38,16 @@ These are settled. Each one that is hard to reverse needs an ADR (see "ADRs to w
    and the engine versions of holder and client may differ.
 8. **Multi attach.** Multi-write by default: any number of writers may attach from the
    same or other machines simultaneously, with optional read-only viewers.
-9. **Layout belongs to the client.** pyttyd knows sessions only. Spaces, tabs, panes and
+9. **Layout belongs to the client.** tyttyy knows sessions only. Spaces, tabs, panes and
    their order are state of each client and are not shared. Each client chooses the
    sessions that it attaches to.
 10. **No upgrade in place.** A new binary applies to new holders. Old holders run their
     old code until their program ends. The front must speak to older holders.
 11. **Status comes from reports.** The holder keeps the last OSC 7501 report of its
-    session and sends changes as events. pyttyd does not read the screen and does not
+    session and sends changes as events. tyttyy does not read the screen and does not
     install hooks into other programs.
 12. **No user management.** Locally the Unix user is the boundary (socket 0600 in a 0700
-    directory, peer check). Remotely access to pyttyd is exactly ssh access to the
+    directory, peer check). Remotely access to tyttyy is exactly ssh access to the
     machine. Tailnet ACLs limit who reaches what.
 13. **Platforms.** Linux and macOS in v0. Windows is a later phase. Graphical programs
     are out of scope.
@@ -56,8 +56,8 @@ These are settled. Each one that is hard to reverse needs an ADR (see "ADRs to w
 
 | Part | Where | Task |
 |---|---|---|
-| Holder (`pyttyd spawn`) | each machine, one per session | Owns the PTY and the program. Keeps screen state in libghostty-vt, a ring of recent output, the last status report. Listens on its own Unix socket. |
-| Front (`pyttyd serve`) | each machine, one per client connection | Lists sessions, starts holders, relays streams and events, owns the remote transport. |
+| Holder (`tyttyy spawn`) | each machine, one per session | Owns the PTY and the program. Keeps screen state in libghostty-vt, a ring of recent output, the last status report. Listens on its own Unix socket. |
+| Front (`tyttyy serve`) | each machine, one per client connection | Lists sessions, starts holders, relays streams and events, owns the remote transport. |
 | pytty | the user's machine | Windows, spaces, tabs, panes. A pane is a session on some machine. |
 | Management server | optional | An ordinary client: joins the sessions and states of all machines, schedules, serves a web view. |
 
@@ -74,7 +74,7 @@ Machines that nobody logs in to need `loginctl enable-linger`.
 | `name` | optional, for people |
 | `command`, `cwd`, `env` | as started; `env` is never returned by a list |
 | `size` | rows, columns, pixels; the writer sets it |
-| `tags` | key-value pairs for clients; pyttyd gives them no meaning |
+| `tags` | key-value pairs for clients; tyttyy gives them no meaning |
 | `created`, `state` | `running` or `exited` with code or signal |
 | `attached` | the writer and the viewers |
 | `status` | last program status report |
@@ -109,7 +109,7 @@ unchanged; `Upgrade` goes away):
 | `Ack` | client to front | `offset` that the client has processed |
 | `Resync` | front to client | snapshot and the `offset` where the stream goes on |
 | `Subscribe` | client to front | events: `Created`, `Exited`, `StatusChanged`, `AttachedChanged` |
-| `Report` | client to front | a status report from a hook (`pyttyd report`) |
+| `Report` | client to front | a status report from a hook (`tyttyy report`) |
 | `Forget` | client to front | acknowledge an exited session |
 
 Two counters carry the remote path. `seq` numbers the input of a client: after a
@@ -133,10 +133,10 @@ Done when: a written list of gaps, and a decision whether the plan below still h
 
 ### Phase 1: holder and front, local
 
-- `pyttyd spawn` and `pyttyd serve` without a network: session, socket, engine, snapshot
+- `tyttyy spawn` and `tyttyy serve` without a network: session, socket, engine, snapshot
   on attach, `Input`, `Output`, `Ack`.
 - Verbs `list`, `attach`, `kill`.
-- pytty runs its local panes through `pyttyd serve`.
+- pytty runs its local panes through `tyttyy serve`.
 
 ### Phase 2: remote panes over ssh
 

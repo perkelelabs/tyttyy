@@ -1,6 +1,6 @@
 # Wire Protocol
 
-`pyttyd` uses two framed binary protocols that share the same framing convention as
+`tyttyy` uses two framed binary protocols that share the same framing convention as
 `pytty-pty`'s `remote` module:
 
 ```

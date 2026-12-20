@@ -2,9 +2,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-IMAGE="${PYTTYD_BUILD_IMAGE:-localhost/pytty-linux:dev}"
-MUSL_IMAGE="${PYTTYD_MUSL_IMAGE:-localhost/pyttyd-musl:dev}"
-TARGET_VOLUME="${PYTTYD_TARGET_VOLUME:-pyttyd-target}"
+IMAGE="${TYTTYY_BUILD_IMAGE:-localhost/pytty-linux:dev}"
+MUSL_IMAGE="${TYTTYY_MUSL_IMAGE:-localhost/tyttyy-musl:dev}"
+TARGET_VOLUME="${TYTTYY_TARGET_VOLUME:-tyttyy-target}"
 
 SECURITY_OPT=()
 [[ -f /sys/fs/selinux/enforce ]] && SECURITY_OPT=(--security-opt label=disable)
@@ -57,24 +57,24 @@ case "$cmd" in
         ;;
     install)
         run_container "$IMAGE" cargo build --release
-        dest="${PYTTYD_INSTALL_DIR:-$HOME/.local/bin}"
+        dest="${TYTTYY_INSTALL_DIR:-$HOME/.local/bin}"
         mkdir -p "$dest"
-        tmp="$dest/.pyttyd.tmp.$$"
-        run_container "$IMAGE" cat /target/release/pyttyd > "$tmp"
+        tmp="$dest/.tyttyy.tmp.$$"
+        run_container "$IMAGE" cat /target/release/tyttyy > "$tmp"
         chmod 0755 "$tmp"
-        mv -f "$tmp" "$dest/pyttyd"
-        echo "installed $dest/pyttyd"
+        mv -f "$tmp" "$dest/tyttyy"
+        echo "installed $dest/tyttyy"
         ;;
     install-static)
         ensure_musl_image
         run_container "$MUSL_IMAGE" cargo build --release --target x86_64-unknown-linux-musl
-        dest="${PYTTYD_INSTALL_DIR:-$HOME/.local/bin}"
+        dest="${TYTTYY_INSTALL_DIR:-$HOME/.local/bin}"
         mkdir -p "$dest"
-        tmp="$dest/.pyttyd.tmp.$$"
-        run_container "$MUSL_IMAGE" cat /target/x86_64-unknown-linux-musl/release/pyttyd > "$tmp"
+        tmp="$dest/.tyttyy.tmp.$$"
+        run_container "$MUSL_IMAGE" cat /target/x86_64-unknown-linux-musl/release/tyttyy > "$tmp"
         chmod 0755 "$tmp"
-        mv -f "$tmp" "$dest/pyttyd"
-        echo "installed static $dest/pyttyd"
+        mv -f "$tmp" "$dest/tyttyy"
+        echo "installed static $dest/tyttyy"
         ;;
     *)
         echo "usage: $0 {build|release|static|test|clippy|fmt|cargo <args>|install|install-static}" >&2

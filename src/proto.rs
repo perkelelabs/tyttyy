@@ -1357,7 +1357,7 @@ mod tests {
                 pixel_width: 960,
                 pixel_height: 640,
             },
-            tags: vec![("project".into(), "pyttyd".into())],
+            tags: vec![("project".into(), "tyttyy".into())],
             created_unix_ms: 1_766_000_000_000,
             state: SessionLifecycle::Running,
             has_writer: true,
@@ -1375,7 +1375,7 @@ mod tests {
                 .unwrap(),
             ),
             offset: 4096,
-            title: "pyttyd".into(),
+            title: "tyttyy".into(),
             foreground_process: Some("cargo".into()),
             echo_enabled: true,
         }

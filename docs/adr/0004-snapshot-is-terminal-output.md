@@ -15,7 +15,7 @@ status report) as standard VT escape sequences.
 
 ## Consequences
 
-- Any terminal emulator (including `pyttyd attach` in a plain terminal) can display a
+- Any terminal emulator (including `tyttyy attach` in a plain terminal) can display a
   snapshot directly.
 - Holder and client may run different engine versions without breaking attach or resync.
 - Engine-internal metadata that has no VT escape representation (such as line timestamps)

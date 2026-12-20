@@ -1,6 +1,6 @@
 //! Transient systemd user scope placement on Linux.
 //!
-//! Mirrors `pytty-pty::scope`: moving a holder into its own `pyttyd-holder-<id>.scope`
+//! Mirrors `pytty-pty::scope`: moving a holder into its own `tyttyy-holder-<id>.scope`
 //! keeps it out of the caller's unit or Flatpak session helper cgroup so it survives
 //! disconnects and restarts. If `busctl` or a user systemd manager is absent, this is a
 //! silent no-op.
@@ -10,14 +10,14 @@ pub fn enter_holder_scope(session_id: &str) {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    const SLICE: &str = "app-com.perkelelabs.Pyttyd.slice";
+    const SLICE: &str = "app-com.perkelelabs.Tyttyy.slice";
     const WAIT: Duration = Duration::from_millis(500);
     const POLL: Duration = Duration::from_millis(5);
 
     let before = std::fs::read_to_string("/proc/self/cgroup").ok();
     let pid = std::process::id().to_string();
-    let unit = format!("pyttyd-holder-{session_id}.scope");
-    let desc = format!("pyttyd session {session_id}");
+    let unit = format!("tyttyy-holder-{session_id}.scope");
+    let desc = format!("tyttyy session {session_id}");
 
     let started = Command::new("busctl")
         .args([

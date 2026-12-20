@@ -1,4 +1,4 @@
-//! Front server (`pyttyd serve`) and machine-wide session discovery helpers.
+//! Front server (`tyttyy serve`) and machine-wide session discovery helpers.
 //!
 //! Each client connection gets its own front process. The front discovers holders under
 //! `<state_dir>/sessions/*.sock`, spawns new holders via `current_exe() __holder`, and
@@ -80,7 +80,7 @@ pub fn resolve_session_socket(state_dir: &Path, query: &str) -> Result<(String, 
     Ok((found.id.clone(), path))
 }
 
-/// Run the client protocol server on stdin/stdout (`pyttyd serve`).
+/// Run the client protocol server on stdin/stdout (`tyttyy serve`).
 pub fn run_serve(state_dir: PathBuf) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -144,7 +144,7 @@ struct UdpState {
 }
 
 fn udp_idle_timeout() -> Duration {
-    let secs = std::env::var("PYTTYD_UDP_IDLE_SECS")
+    let secs = std::env::var("TYTTYY_UDP_IDLE_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(DEFAULT_UDP_IDLE_SECS);

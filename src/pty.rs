@@ -206,7 +206,7 @@ pub fn kill_process_group(pid: Pid, signal: i32) -> io::Result<()> {
     }
 }
 
-/// Spawn a detached background process (`pyttyd __holder`) with a ready pipe.
+/// Spawn a detached background process (`tyttyy __holder`) with a ready pipe.
 /// Returns `Ok(())` once the child writes `"ok\n"` to the ready pipe.
 pub fn spawn_detached_holder(exe: &Path, args: &[String], stderr_log: &Path) -> io::Result<()> {
     let (read_fd, write_fd) = rustix::pipe::pipe()?;

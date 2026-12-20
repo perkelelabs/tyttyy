@@ -1,4 +1,4 @@
-//! Per-session holder process (`pyttyd __holder`).
+//! Per-session holder process (`tyttyy __holder`).
 //!
 //! Owns one PTY master, one child process, one headless `HolderVt`, one `OutputRing`, and
 //! one Unix domain socket speaking the small, stable holder protocol.
@@ -29,7 +29,7 @@ use crate::vt::HolderVt;
 /// Per-client outbound byte buffer limit before dropping pending `Output` and flagging `Resync`.
 const CLIENT_QUEUE_LIMIT: usize = 512 << 10;
 
-/// Arguments passed to `pyttyd __holder`.
+/// Arguments passed to `tyttyy __holder`.
 #[derive(Clone, Debug)]
 pub struct HolderConfig {
     pub id: String,
@@ -242,7 +242,7 @@ impl HolderShared {
     }
 }
 
-/// Entrypoint for `pyttyd __holder`.
+/// Entrypoint for `tyttyy __holder`.
 pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
     // Ensure the inherited ready pipe is never leaked to busctl or the PTY child.
     if let Some(fd) = cfg.ready_fd {
@@ -298,9 +298,9 @@ pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
     scope::enter_holder_scope(&cfg.id);
 
     let mut env = cfg.env.clone();
-    env.push(("PYTTYD_SESSION".to_owned(), cfg.id.clone()));
+    env.push(("TYTTYY_SESSION".to_owned(), cfg.id.clone()));
     env.push((
-        "PYTTYD_STATE_DIR".to_owned(),
+        "TYTTYY_STATE_DIR".to_owned(),
         cfg.state_dir.to_string_lossy().into_owned(),
     ));
 

@@ -18,7 +18,7 @@ through it (plus a lightweight OSC 7501 sniffer).
 
 - Attach and resync always have an authoritative screen state, even if no client was
   attached earlier or the client fell behind the ring buffer.
-- `pyttyd history` and `pyttyd wait` work when no UI client is attached.
+- `tyttyy history` and `tyttyy wait` work when no UI client is attached.
 - Every output byte is parsed in the holder as well as in attached graphical clients.
 - While no writer is attached, the holder answers VT queries itself so programs do not
   block; while a writer is attached, only the writer answers to avoid duplicate replies.

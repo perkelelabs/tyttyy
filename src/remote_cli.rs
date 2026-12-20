@@ -1,6 +1,6 @@
-//! Remote client (`pyttyd --host <host> ...`) with encrypted ChaCha20-Poly1305 UDP transport.
+//! Remote client (`tyttyy --host <host> ...`) with encrypted ChaCha20-Poly1305 UDP transport.
 //!
-//! Opens `ssh <host> pyttyd serve` (or `PYTTYD_TRANSPORT` for tests), negotiates an ephemeral
+//! Opens `ssh <host> tyttyy serve` (or `TYTTYY_TRANSPORT` for tests), negotiates an ephemeral
 //! UDP port and 256-bit in-memory key via `OpenUdp`, probes with `Ping`/`Pong`, and runs the
 //! client protocol directly over authenticated encrypted UDP (falling back transparently to
 //! SSH stdio if UDP does not pass).
@@ -124,7 +124,7 @@ struct ReliabilityState {
     unacked_inputs: BTreeMap<String, VecDeque<UnackedInput>>,
 }
 
-/// Connected remote `pyttyd serve` client using encrypted UDP (with SSH stdio fallback).
+/// Connected remote `tyttyy serve` client using encrypted UDP (with SSH stdio fallback).
 pub struct RemoteFront {
     host: String,
     client_key: String,
@@ -185,7 +185,7 @@ impl RemoteFront {
         match read_reply_for(&mut reader, 1)? {
             ClientReply::Hello { major, .. } if major == PROTOCOL_MAJOR => {}
             ClientReply::Failed(msg) => return Err(msg),
-            _ => return Err("unexpected hello reply from remote pyttyd".into()),
+            _ => return Err("unexpected hello reply from remote tyttyy".into()),
         }
 
         // Optional encrypted UDP upgrade.
@@ -194,7 +194,7 @@ impl RemoteFront {
                 Ok(client) => Some(Arc::new(client)),
                 Err(reason) => {
                     if verbose {
-                        eprintln!("[pyttyd] udp unavailable ({reason}), using ssh stdio");
+                        eprintln!("[tyttyy] udp unavailable ({reason}), using ssh stdio");
                     }
                     None
                 }
@@ -491,28 +491,28 @@ fn channel_for_request(req: &ClientRequest) -> u32 {
 }
 
 fn build_transport_command(host: &str) -> Result<Command, String> {
-    if let Ok(custom) = std::env::var("PYTTYD_TRANSPORT") {
+    if let Ok(custom) = std::env::var("TYTTYY_TRANSPORT") {
         let parts: Vec<&str> = custom.split_whitespace().collect();
         if let Some((prog, args)) = parts.split_first() {
             let mut cmd = Command::new(prog);
             cmd.args(args);
             return Ok(cmd);
         }
-        return Err("PYTTYD_TRANSPORT is empty".into());
+        return Err("TYTTYY_TRANSPORT is empty".into());
     }
     let mut cmd = Command::new("ssh");
-    cmd.args(["-T", host, "pyttyd", "serve"]);
+    cmd.args(["-T", host, "tyttyy", "serve"]);
     Ok(cmd)
 }
 
 fn resolve_target_ip(host: &str) -> Result<IpAddr, String> {
-    if let Ok(override_ip) = std::env::var("PYTTYD_UDP_HOST")
+    if let Ok(override_ip) = std::env::var("TYTTYY_UDP_HOST")
         && !override_ip.trim().is_empty()
     {
         return override_ip
             .trim()
             .parse::<IpAddr>()
-            .map_err(|e| format!("invalid PYTTYD_UDP_HOST: {e}"));
+            .map_err(|e| format!("invalid TYTTYY_UDP_HOST: {e}"));
     }
     let host_only = host.rsplit('@').next().unwrap_or(host);
     if let Ok(ip) = host_only.parse::<IpAddr>() {
@@ -576,7 +576,7 @@ fn try_open_udp(
                         .map_err(|e| format!("udp timeout: {e}"))?;
                     if verbose {
                         eprintln!(
-                            "[pyttyd] udp connected to {server_addr} (rtt {:.1}ms)",
+                            "[tyttyy] udp connected to {server_addr} (rtt {:.1}ms)",
                             rtt.as_secs_f64() * 1000.0
                         );
                     }
@@ -739,7 +739,7 @@ fn stdio_rx_loop(
     pending.lock().clear();
 }
 
-/// Run a local stdio Client Protocol v1 bridge backed by a remote `pyttyd serve`
+/// Run a local stdio Client Protocol v1 bridge backed by a remote `tyttyy serve`
 /// over encrypted UDP (with transparent SSH stdio fallback).
 pub fn run_bridge_stdio(host: &str, allow_udp: bool, verbose: bool) -> Result<(), String> {
     let (remote, bridge_rx) = RemoteFront::connect_bridge(host, allow_udp, verbose)?;

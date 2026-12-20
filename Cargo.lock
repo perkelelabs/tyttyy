@@ -127,18 +127,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pyttyd"
-version = "0.1.0"
-dependencies = [
- "base64",
- "libc",
- "libghostty-vt",
- "memchr",
- "parking_lot",
- "rustix",
-]
-
-[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -190,6 +178,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tyttyy"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "libc",
+ "libghostty-vt",
+ "memchr",
+ "parking_lot",
+ "rustix",
 ]
 
 [[package]]

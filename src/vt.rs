@@ -119,7 +119,7 @@ impl HolderVt {
         }
     }
 
-    /// Apply a status report directly (for example from `pyttyd report`).
+    /// Apply a status report directly (for example from `tyttyy report`).
     /// Returns `true` if the stored status changed.
     pub fn apply_status(&mut self, report: ProgramStatusReport) -> bool {
         let next = if matches!(report.state, crate::osc::ProgramState::Clear) {
