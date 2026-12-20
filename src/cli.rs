@@ -1,7 +1,8 @@
 //! Command-line interface for the single `tyttyy` binary.
 
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::os::fd::{AsFd, RawFd};
+use std::os::fd::{AsFd, FromRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,12 +13,13 @@ use parking_lot::Mutex;
 use rustix::termios::{self, LocalModes, OptionalActions, Termios};
 
 use crate::front;
-use crate::holder::{self, HolderConfig};
+use crate::holder::{self, AdoptConfig, HolderConfig};
 use crate::osc::{BlockedKind, ProgramState, ProgramStatusReport};
 use crate::paths;
 use crate::proto::{
-    ClientReply, ClientRequest, EVENT_ALL, HolderReply, HolderRequest, PtySize, Role, SessionEvent,
-    SessionLifecycle, SessionSummary, read_frame, write_frame,
+    AdoptReply, AdoptRequest, ClientReply, ClientRequest, EVENT_ALL, HolderReply, HolderRequest,
+    PtySize, Role, SessionEvent, SessionLifecycle, SessionSummary, read_frame, recv_frame_with_fd,
+    send_frame_with_fd, write_frame,
 };
 use crate::remote_cli::RemoteFront;
 
@@ -52,6 +54,8 @@ fn is_known_verb(s: &str) -> bool {
             | "history"
             | "tail"
             | "report"
+            | "adopt"
+            | "handoff"
             | "-h"
             | "--help"
             | "help"
@@ -171,6 +175,8 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         "history" => cmd_history(host, opts, inv.args),
         "tail" => cmd_tail(host, opts, inv.args),
         "report" => cmd_report(host, opts, inv.args),
+        "adopt" => cmd_adopt(host, inv.args),
+        "handoff" => cmd_handoff(host, inv.args),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -213,6 +219,8 @@ Commands:
   history <id-or-name> [--vt]
   tail <id-or-name> [--follow|-f] [--bytes N]
   report [--session ID] --state <state> [--kind <kind>] [--progress N] [--app NAME] [--title TEXT] [--msg TEXT]
+  adopt --socket-fd N
+  handoff --socket-fd N <id-or-name>
 
 Global flags:
   -v, --verbose   Show UDP transport status
@@ -230,6 +238,9 @@ fn cmd_holder(args: Vec<String>) -> Result<(), String> {
     let mut tags = Vec::new();
     let mut env = Vec::new();
     let mut command = Vec::new();
+    let mut adopt_master_fd: Option<RawFd> = None;
+    let mut adopt_pid: Option<u32> = None;
+    let mut adopt_seed_fd: Option<RawFd> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -249,6 +260,18 @@ fn cmd_holder(args: Vec<String>) -> Result<(), String> {
             "--ready-fd" => {
                 i += 1;
                 ready_fd = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--adopt-master-fd" => {
+                i += 1;
+                adopt_master_fd = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--adopt-pid" => {
+                i += 1;
+                adopt_pid = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--adopt-seed-fd" => {
+                i += 1;
+                adopt_seed_fd = args.get(i).and_then(|v| v.parse().ok());
             }
             "--name" => {
                 i += 1;
@@ -303,6 +326,15 @@ fn cmd_holder(args: Vec<String>) -> Result<(), String> {
     if !paths::valid_session_id(&id) {
         return Err(format!("invalid session id '{id}'"));
     }
+    let adopt = match (adopt_master_fd, adopt_pid) {
+        (Some(master_fd), Some(child_pid)) => Some(AdoptConfig {
+            master_fd,
+            child_pid,
+            seed_fd: adopt_seed_fd,
+        }),
+        (None, None) => None,
+        _ => return Err("--adopt-master-fd and --adopt-pid must be provided together".into()),
+    };
     let state_dir = state_dir.ok_or("missing --state-dir")?;
     holder::run_holder(HolderConfig {
         id,
@@ -314,6 +346,7 @@ fn cmd_holder(args: Vec<String>) -> Result<(), String> {
         tags,
         command,
         env,
+        adopt,
     })
     .map_err(|e| e.to_string())
 }
@@ -1606,6 +1639,105 @@ fn cmd_report(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result
         HolderReply::Ok => Ok(()),
         HolderReply::Failed(msg) => Err(msg),
         _ => Err("unexpected report reply".into()),
+    }
+}
+
+fn cmd_adopt(host: Option<&str>, args: Vec<String>) -> Result<(), String> {
+    if host.is_some() {
+        return Err("adopt only supports local sessions".into());
+    }
+    let mut socket_fd: Option<RawFd> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket-fd" => {
+                i += 1;
+                socket_fd = Some(
+                    args.get(i)
+                        .ok_or("missing value for --socket-fd")?
+                        .parse()
+                        .map_err(|_| "invalid --socket-fd")?,
+                );
+            }
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+    let fd = socket_fd.ok_or("missing --socket-fd")?;
+    if fd <= 2 {
+        return Err(format!("invalid --socket-fd {fd}"));
+    }
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let (frame, maybe_fd) = recv_frame_with_fd(&stream)
+        .map_err(|e| e.to_string())?
+        .ok_or("closed before adopt request")?;
+    let reply = match AdoptRequest::decode(frame.tag, &frame.body) {
+        Ok(req) => match maybe_fd {
+            Some(master_fd) => match paths::state_dir()
+                .and_then(|dir| holder::spawn_adopted_holder_process(&dir, &req, master_fd))
+            {
+                Ok(session_id) => AdoptReply::Adopted { session_id },
+                Err(err) => AdoptReply::Failed(err.to_string()),
+            },
+            None => AdoptReply::Failed("adopt request missing PTY master fd".into()),
+        },
+        Err(err) => AdoptReply::Failed(err.to_string()),
+    };
+    let (tag, body) = reply.encode();
+    send_frame_with_fd(&stream, tag, frame.req_id, &body, None).map_err(|e| e.to_string())?;
+    match reply {
+        AdoptReply::Adopted { .. } => Ok(()),
+        AdoptReply::Failed(msg) => Err(msg),
+    }
+}
+
+fn cmd_handoff(host: Option<&str>, args: Vec<String>) -> Result<(), String> {
+    if host.is_some() {
+        return Err("handoff only supports local sessions".into());
+    }
+    let mut socket_fd: Option<RawFd> = None;
+    let mut target: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket-fd" => {
+                i += 1;
+                socket_fd = Some(
+                    args.get(i)
+                        .ok_or("missing value for --socket-fd")?
+                        .parse()
+                        .map_err(|_| "invalid --socket-fd")?,
+                );
+            }
+            other if !other.starts_with('-') && target.is_none() => {
+                target = Some(other.to_owned());
+            }
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+    let fd = socket_fd.ok_or("missing --socket-fd")?;
+    if fd <= 2 {
+        return Err(format!("invalid --socket-fd {fd}"));
+    }
+    let target = target.ok_or("missing session id or name")?;
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let res = paths::state_dir()
+        .map_err(|e| e.to_string())
+        .and_then(|dir| front::resolve_session_socket(&dir, &target))
+        .and_then(|(_, sock)| holder::handoff_holder_socket(&sock).map_err(|e| e.to_string()));
+    match res {
+        Ok((reply, master)) => {
+            let (tag, body) = reply.encode();
+            send_frame_with_fd(&stream, tag, 1, &body, Some(master.as_fd()))
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(msg) => {
+            let (tag, body) = HolderReply::Failed(msg.clone()).encode();
+            let _ = send_frame_with_fd(&stream, tag, 1, &body, None);
+            Err(msg)
+        }
     }
 }
 

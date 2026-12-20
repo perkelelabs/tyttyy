@@ -4,8 +4,8 @@
 //! one Unix domain socket speaking the small, stable holder protocol.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, BufReader, BufWriter};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,8 +17,9 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::paths;
 use crate::proto::{
-    ExitStatus, HolderReply, HolderRequest, PROTOCOL_MAJOR, PROTOCOL_MINOR, PtySize, SessionEvent,
-    SessionLifecycle, SessionSummary, UNKNOWN_REQUEST, read_frame, write_frame,
+    AdoptRequest, ExitStatus, HolderReply, HolderRequest, PROTOCOL_MAJOR, PROTOCOL_MINOR, PtySize,
+    SessionEvent, SessionLifecycle, SessionSummary, UNKNOWN_REQUEST, read_frame,
+    recv_frame_with_fd, send_frame_with_fd, write_frame,
 };
 use crate::pty::{self, SpawnedPty};
 use crate::ring::OutputRing;
@@ -28,6 +29,14 @@ use crate::vt::HolderVt;
 
 /// Per-client outbound byte buffer limit before dropping pending `Output` and flagging `Resync`.
 const CLIENT_QUEUE_LIMIT: usize = 512 << 10;
+
+/// Adopted PTY configuration passed to `tyttyy __holder --adopt-*`.
+#[derive(Clone, Debug)]
+pub struct AdoptConfig {
+    pub master_fd: RawFd,
+    pub child_pid: u32,
+    pub seed_fd: Option<RawFd>,
+}
 
 /// Arguments passed to `tyttyy __holder`.
 #[derive(Clone, Debug)]
@@ -41,10 +50,11 @@ pub struct HolderConfig {
     pub tags: Vec<(String, String)>,
     pub command: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub adopt: Option<AdoptConfig>,
 }
 
 struct ClientQueue {
-    msgs: VecDeque<(u64, HolderReply)>,
+    msgs: VecDeque<(u64, HolderReply, bool)>,
     queued_bytes: usize,
     needs_resync: bool,
     closed: bool,
@@ -89,11 +99,15 @@ impl ClientHandle {
     }
 
     fn push_reply(&self, req_id: u64, reply: HolderReply) {
+        self.push_reply_with_master(req_id, reply, false);
+    }
+
+    fn push_reply_with_master(&self, req_id: u64, reply: HolderReply, attach_master: bool) {
         let mut q = self.queue.lock();
         if q.closed {
             return;
         }
-        q.msgs.push_back((req_id, reply));
+        q.msgs.push_back((req_id, reply, attach_master));
         self.cv.notify_one();
     }
 
@@ -109,7 +123,7 @@ impl ClientHandle {
         if q.queued_bytes.saturating_add(data.len()) > CLIENT_QUEUE_LIMIT {
             // Drop stale Output messages only; keep direct replies and events.
             q.msgs
-                .retain(|(id, msg)| *id != 0 || !matches!(msg, HolderReply::Output { .. }));
+                .retain(|(id, msg, _)| *id != 0 || !matches!(msg, HolderReply::Output { .. }));
             q.queued_bytes = 0;
             q.needs_resync = true;
             self.cv.notify_one();
@@ -124,6 +138,7 @@ impl ClientHandle {
                 echo_enabled,
                 data,
             },
+            false,
         ));
         self.cv.notify_one();
         false
@@ -134,7 +149,7 @@ impl ClientHandle {
         if q.closed {
             return;
         }
-        q.msgs.push_back((0, HolderReply::Event(event)));
+        q.msgs.push_back((0, HolderReply::Event(event), false));
         self.cv.notify_one();
     }
 
@@ -166,6 +181,10 @@ struct HolderShared {
     retention: Duration,
     master: OwnedFd,
     child_pid: rustix::process::Pid,
+    adopted: bool,
+    handed_off: AtomicBool,
+    reader_pause: Mutex<(bool, bool)>,
+    reader_cv: Condvar,
     wake_tx: OwnedFd,
     shutdown: AtomicBool,
     next_client_id: AtomicU64,
@@ -297,26 +316,103 @@ pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
 
     scope::enter_holder_scope(&cfg.id);
 
-    let mut env = cfg.env.clone();
-    env.push(("TYTTYY_SESSION".to_owned(), cfg.id.clone()));
-    env.push((
-        "TYTTYY_STATE_DIR".to_owned(),
-        cfg.state_dir.to_string_lossy().into_owned(),
-    ));
-
-    let spawned: SpawnedPty = match pty::spawn_pty(&cfg.command, cfg.cwd.as_deref(), &env, cfg.size)
-    {
-        Ok(s) => s,
-        Err(err) => {
+    let (spawned, adopted, seed) = if let Some(adopt) = cfg.adopt {
+        if adopt.master_fd <= 2 {
             let _ = std::fs::remove_file(&tmp_sock_path);
+            let err = io::Error::other(format!("invalid adopt master fd {}", adopt.master_fd));
             if let Some(fd) = cfg.ready_fd {
-                pty::notify_ready(fd, &format!("spawn: {err}"));
+                pty::notify_ready(fd, &format!("adopt: {err}"));
             }
             return Err(err);
         }
+        let master = unsafe { OwnedFd::from_raw_fd(adopt.master_fd) };
+        if let Err(err) = rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC) {
+            let _ = std::fs::remove_file(&tmp_sock_path);
+            if let Some(fd) = cfg.ready_fd {
+                pty::notify_ready(fd, &format!("adopt cloexec: {err}"));
+            }
+            return Err(err.into());
+        }
+        if !pty::is_tty(&master) {
+            let _ = std::fs::remove_file(&tmp_sock_path);
+            let err = io::Error::other("adopted descriptor is not a terminal");
+            if let Some(fd) = cfg.ready_fd {
+                pty::notify_ready(fd, &format!("adopt: {err}"));
+            }
+            return Err(err);
+        }
+        if let Err(err) = pty::set_nonblocking(&master) {
+            let _ = std::fs::remove_file(&tmp_sock_path);
+            if let Some(fd) = cfg.ready_fd {
+                pty::notify_ready(fd, &format!("adopt nonblock: {err}"));
+            }
+            return Err(err);
+        }
+        let Some(pid) = i32::try_from(adopt.child_pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        else {
+            let _ = std::fs::remove_file(&tmp_sock_path);
+            let err = io::Error::other(format!("invalid adopt pid {}", adopt.child_pid));
+            if let Some(fd) = cfg.ready_fd {
+                pty::notify_ready(fd, &format!("adopt: {err}"));
+            }
+            return Err(err);
+        };
+        let mut seed_bytes = Vec::new();
+        if let Some(sfd) = adopt.seed_fd {
+            let mut f = unsafe { std::fs::File::from_raw_fd(sfd) };
+            let _ = rustix::io::fcntl_setfd(f.as_fd(), rustix::io::FdFlags::CLOEXEC);
+            let _ = f.seek(SeekFrom::Start(0));
+            if let Err(err) = f.read_to_end(&mut seed_bytes) {
+                let _ = std::fs::remove_file(&tmp_sock_path);
+                if let Some(fd) = cfg.ready_fd {
+                    pty::notify_ready(fd, &format!("adopt seed: {err}"));
+                }
+                return Err(err);
+            }
+        }
+        let cmd = if cfg.command.is_empty() {
+            vec!["sh".to_owned()]
+        } else {
+            cfg.command.clone()
+        };
+        (
+            SpawnedPty {
+                master,
+                pid,
+                command: cmd,
+            },
+            true,
+            seed_bytes,
+        )
+    } else {
+        let mut env = cfg.env.clone();
+        env.push(("TYTTYY_SESSION".to_owned(), cfg.id.clone()));
+        env.push((
+            "TYTTYY_STATE_DIR".to_owned(),
+            cfg.state_dir.to_string_lossy().into_owned(),
+        ));
+        let s = match pty::spawn_pty(&cfg.command, cfg.cwd.as_deref(), &env, cfg.size) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_sock_path);
+                if let Some(fd) = cfg.ready_fd {
+                    pty::notify_ready(fd, &format!("spawn: {err}"));
+                }
+                return Err(err);
+            }
+        };
+        (s, false, Vec::new())
     };
 
-    let vt = match HolderVt::new(cfg.size) {
+    let init_size = if adopted && (cfg.size.rows == 0 || cfg.size.cols == 0) {
+        pty::query_winsize(&spawned.master).unwrap_or_default()
+    } else {
+        cfg.size
+    };
+
+    let mut vt = match HolderVt::new(init_size) {
         Ok(v) => v,
         Err(err) => {
             let _ = std::fs::remove_file(&tmp_sock_path);
@@ -326,6 +422,11 @@ pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
             return Err(io::Error::other(err));
         }
     };
+    let mut ring = OutputRing::new(paths::ring_bytes());
+    if !seed.is_empty() {
+        let _ = vt.feed(&seed);
+        ring.push(&seed);
+    }
 
     let (wake_rx, wake_tx) = match pty::wake_pipe() {
         Ok(pair) => pair,
@@ -350,14 +451,18 @@ pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
         retention: Duration::from_secs(paths::retention_secs()),
         master: spawned.master,
         child_pid: spawned.pid,
+        adopted,
+        handed_off: AtomicBool::new(false),
+        reader_pause: Mutex::new((false, false)),
+        reader_cv: Condvar::new(),
         wake_tx,
         shutdown: AtomicBool::new(false),
         next_client_id: AtomicU64::new(1),
         inner: Mutex::new(HolderInner {
             vt,
-            ring: OutputRing::new(paths::ring_bytes()),
+            ring,
             sm: SessionStateMachine::new(),
-            size: cfg.size,
+            size: init_size,
             clients: HashMap::new(),
             echo_enabled: echo,
             foreground_process: fg,
@@ -395,6 +500,14 @@ fn pty_reader_loop(shared: Arc<HolderShared>, wake_rx: OwnedFd) {
     loop {
         if shared.shutdown.load(Ordering::Relaxed) {
             break;
+        }
+        {
+            let mut pause = shared.reader_pause.lock();
+            if pause.0 {
+                pause.1 = true;
+                shared.reader_cv.notify_all();
+                return;
+            }
         }
 
         let now = Instant::now();
@@ -446,6 +559,12 @@ fn pty_reader_loop(shared: Arc<HolderShared>, wake_rx: OwnedFd) {
 
         if pfds[1].revents != 0 {
             pty::drain_wake(&wake_rx);
+            let mut pause = shared.reader_pause.lock();
+            if pause.0 {
+                pause.1 = true;
+                shared.reader_cv.notify_all();
+                return;
+            }
         }
 
         if pty_open && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
@@ -518,7 +637,19 @@ fn pty_reader_loop(shared: Arc<HolderShared>, wake_rx: OwnedFd) {
         }
 
         // Check if child exited (whether or not PTY reported EOF yet).
-        if let Ok(Some(status)) = pty::try_wait(shared.child_pid) {
+        // Adopted holders are not the child's parent, so `waitpid` would return `ECHILD`
+        // immediately; detect exit solely from PTY slave EOF/EIO in that case.
+        if shared.adopted {
+            if !pty_open {
+                record_exit(
+                    &shared,
+                    ExitStatus {
+                        code: None,
+                        signal: None,
+                    },
+                );
+            }
+        } else if let Ok(Some(status)) = pty::try_wait(shared.child_pid) {
             record_exit(&shared, status);
             if !pty_open {
                 let inner = shared.inner.lock();
@@ -629,9 +760,22 @@ fn serve_client(
             };
 
             match next {
-                Some(Ok((req_id, reply))) => {
+                Some(Ok((req_id, reply, attach_master))) => {
                     let (tag, body) = reply.encode();
-                    if write_frame(&mut w, tag, req_id, &body).is_err() {
+                    if attach_master {
+                        let _ = w.flush();
+                        let _ = send_frame_with_fd(
+                            w.get_ref(),
+                            tag,
+                            req_id,
+                            &body,
+                            Some(writer_shared.master.as_fd()),
+                        );
+                        writer_shared.shutdown.store(true, Ordering::Relaxed);
+                        pty::ring_wake(&writer_shared.wake_tx);
+                        let _ = w.get_ref().shutdown(std::net::Shutdown::Both);
+                        break;
+                    } else if write_frame(&mut w, tag, req_id, &body).is_err() {
                         break;
                     }
                 }
@@ -917,6 +1061,79 @@ fn handle_holder_request(
             handle.set_subscribed(enabled);
             handle.push_reply(req_id, HolderReply::Ok);
         }
+        HolderRequest::HandOff => {
+            if shared.handed_off.swap(true, Ordering::AcqRel) {
+                handle.push_reply(
+                    req_id,
+                    HolderReply::Failed("session already handed off".into()),
+                );
+                return;
+            }
+            {
+                let inner = shared.inner.lock();
+                if matches!(inner.sm.lifecycle(), SessionLifecycle::Exited(_)) {
+                    shared.handed_off.store(false, Ordering::Release);
+                    handle.push_reply(
+                        req_id,
+                        HolderReply::Failed("cannot hand off exited session".into()),
+                    );
+                    return;
+                }
+            }
+            let paused = {
+                let mut pause = shared.reader_pause.lock();
+                pause.0 = true;
+                pty::ring_wake(&shared.wake_tx);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !pause.1 {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    shared.reader_cv.wait_for(&mut pause, remaining);
+                }
+                let ok = pause.1;
+                if !ok {
+                    pause.0 = false;
+                }
+                ok
+            };
+            if !paused {
+                shared.handed_off.store(false, Ordering::Release);
+                handle.push_reply(
+                    req_id,
+                    HolderReply::Failed("timed out pausing PTY reader for handoff".into()),
+                );
+                return;
+            }
+            let (reply, others) = {
+                let inner = shared.inner.lock();
+                let child_pid = shared.child_pid.as_raw_pid().unsigned_abs();
+                let cwd = pty::process_cwd(child_pid)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .or_else(|| shared.cwd.clone());
+                let reply = HolderReply::HandedOff {
+                    child_pid,
+                    size: inner.size,
+                    snapshot: inner.vt.snapshot_vt(),
+                    cwd,
+                    command: shared.command.clone(),
+                    name: shared.name.clone(),
+                    tags: shared.tags.clone(),
+                };
+                let others: Vec<Arc<ClientHandle>> = inner
+                    .clients
+                    .iter()
+                    .filter(|&(&cid, _)| cid != client_id)
+                    .map(|(_, c)| c.clone())
+                    .collect();
+                (reply, others)
+            };
+            for c in others {
+                c.close();
+            }
+            handle.push_reply_with_master(req_id, reply, true);
+        }
     }
 }
 
@@ -1040,4 +1257,119 @@ pub fn spawn_holder_process(
 
     pty::spawn_detached_holder(&exe, &args, &log_path)?;
     Ok(id)
+}
+
+/// Spawn a new detached holder adopting an existing PTY master descriptor and child PID.
+pub fn spawn_adopted_holder_process(
+    state_dir: &Path,
+    req: &AdoptRequest,
+    master_fd: OwnedFd,
+) -> io::Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let _ = paths::ensure_state_dirs(state_dir)?;
+    let id = paths::generate_session_id();
+    let exe = std::env::current_exe()?;
+    let log_path = state_dir.join("holder.log");
+
+    let seed_file = if !req.seed.is_empty() {
+        let seed_path = state_dir.join(format!(".adopt-seed-{id}.tmp"));
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&seed_path)?;
+        let _ = std::fs::remove_file(&seed_path);
+        f.write_all(&req.seed)?;
+        f.seek(SeekFrom::Start(0))?;
+        Some(f)
+    } else {
+        None
+    };
+
+    let mut args = vec![
+        "__holder".to_owned(),
+        "--id".to_owned(),
+        id.clone(),
+        "--state-dir".to_owned(),
+        state_dir.to_string_lossy().into_owned(),
+        "--adopt-master-fd".to_owned(),
+        master_fd.as_raw_fd().to_string(),
+        "--adopt-pid".to_owned(),
+        req.child_pid.to_string(),
+        "--rows".to_owned(),
+        req.size.rows.to_string(),
+        "--cols".to_owned(),
+        req.size.cols.to_string(),
+        "--pixel-width".to_owned(),
+        req.size.pixel_width.to_string(),
+        "--pixel-height".to_owned(),
+        req.size.pixel_height.to_string(),
+    ];
+    let mut inherit = vec![master_fd.as_raw_fd()];
+    if let Some(ref f) = seed_file {
+        args.push("--adopt-seed-fd".to_owned());
+        args.push(f.as_raw_fd().to_string());
+        inherit.push(f.as_raw_fd());
+    }
+    if let Some(ref n) = req.name {
+        args.push("--name".to_owned());
+        args.push(n.clone());
+    }
+    if let Some(ref c) = req.cwd {
+        args.push("--cwd".to_owned());
+        args.push(c.clone());
+    }
+    for (k, v) in &req.tags {
+        args.push("--tag".to_owned());
+        args.push(format!("{k}={v}"));
+    }
+    if !req.command.is_empty() {
+        args.push("--".to_owned());
+        args.extend(req.command.iter().cloned());
+    }
+
+    pty::spawn_detached_holder_with_fds(&exe, &args, &log_path, &inherit)?;
+    drop(seed_file);
+    drop(master_fd);
+    Ok(id)
+}
+
+/// Request live handoff from an existing holder socket, returning `HolderReply::HandedOff`
+/// and the transferred PTY master descriptor.
+pub fn handoff_holder_socket(path: &Path) -> io::Result<(HolderReply, OwnedFd)> {
+    let (stream, _) = connect_holder(path)?;
+    let (tag, body) = HolderRequest::HandOff.encode();
+    let mut w = BufWriter::new(stream.try_clone()?);
+    write_frame(&mut w, tag, 3, &body)?;
+    loop {
+        let Some((frame, fd)) = recv_frame_with_fd(&stream)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "holder closed during handoff",
+            ));
+        };
+        if frame.req_id != 3 {
+            continue;
+        }
+        match HolderReply::decode(frame.tag, &frame.body)? {
+            Some(reply @ HolderReply::HandedOff { .. }) => {
+                let master = fd.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "holder handoff reply missing PTY master fd",
+                    )
+                })?;
+                return Ok((reply, master));
+            }
+            Some(HolderReply::Failed(msg)) => return Err(io::Error::other(msg)),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected handoff reply from holder",
+                ));
+            }
+        }
+    }
 }

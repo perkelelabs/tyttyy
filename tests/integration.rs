@@ -1773,3 +1773,183 @@ fn rapid_spawn_while_subscribed_and_listing() {
         assert!(sock.exists(), "socket missing for session {id}: {sock:?}");
     }
 }
+
+#[test]
+fn adopt_and_handoff_roundtrip_preserves_live_shell() {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsFd, FromRawFd};
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    use tyttyy::proto::{AdoptReply, AdoptRequest, recv_frame_with_fd, send_frame_with_fd};
+
+    let dir = TestDir::new("migrate");
+    let raw = tyttyy::pty::spawn_pty(
+        &["/bin/sh".into()],
+        Some("/tmp"),
+        &[],
+        PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        },
+    )
+    .unwrap();
+    let orig_pid = raw.pid.as_raw_pid().unsigned_abs();
+
+    let mut raw_file = unsafe { std::fs::File::from_raw_fd(raw.master.as_raw_fd()) };
+    std::mem::forget(raw.master);
+    raw_file.write_all(b"echo BEFORE_ADOPT_$$\n").unwrap();
+    raw_file.flush().unwrap();
+    thread::sleep(Duration::from_millis(100));
+
+    // Reconstruct OwnedFd from raw_file for adopt transfer.
+    let adopt_master = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_file.as_raw_fd()) };
+    std::mem::forget(raw_file);
+
+    // 1. Adopt raw PTY into tyttyy via `tyttyy adopt --socket-fd 3`.
+    let (sock_a, sock_b) = UnixStream::pair().unwrap();
+    let sock_b_fd = sock_b.as_raw_fd();
+    let mut adopt_cmd = Command::new(bin_path());
+    adopt_cmd
+        .env("TYTTYY_STATE_DIR", &dir.path)
+        .args(["adopt", "--socket-fd", "3"]);
+    unsafe {
+        adopt_cmd.pre_exec(move || {
+            if sock_b_fd == 3 {
+                let flags = libc::fcntl(3, libc::F_GETFD);
+                libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+            } else if libc::dup2(sock_b_fd, 3) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut adopt_child = adopt_cmd.spawn().unwrap();
+    drop(sock_b);
+
+    let (tag, body) = AdoptRequest {
+        child_pid: orig_pid,
+        size: PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        },
+        name: Some("migrated".into()),
+        cwd: Some("/tmp".into()),
+        command: vec!["/bin/sh".into()],
+        tags: vec![("origin".into(), "raw".into())],
+        seed: b"SEED_LINE\r\n".to_vec(),
+    }
+    .encode();
+    send_frame_with_fd(&sock_a, tag, 1, &body, Some(adopt_master.as_fd())).unwrap();
+    drop(adopt_master);
+
+    let (reply_frame, _) = recv_frame_with_fd(&sock_a).unwrap().unwrap();
+    let session_id = match AdoptReply::decode(reply_frame.tag, &reply_frame.body).unwrap() {
+        AdoptReply::Adopted { session_id } => session_id,
+        AdoptReply::Failed(msg) => panic!("adopt failed: {msg}"),
+    };
+    assert!(adopt_child.wait().unwrap().success());
+
+    // 2. Attach via front, verify seed + live shell I/O inside tyttyy.
+    let srv = ServeProc::start(&dir.path, &[]);
+    assert!(matches!(
+        srv.client
+            .call(ClientRequest::Attach {
+                session: session_id.clone(),
+                role: Role::Writer,
+                from_offset: 0,
+                force_writer: false,
+                want_snapshot: true,
+                client_key: "mig-test".into(),
+            })
+            .unwrap(),
+        ClientReply::Attached { .. }
+    ));
+    assert!(matches!(
+        srv.client
+            .call(ClientRequest::Input {
+                session: session_id.clone(),
+                seq: 1,
+                data: b"echo INSIDE_TYTTYY_$$\n".to_vec(),
+            })
+            .unwrap(),
+        ClientReply::Ok
+    ));
+    let expected_inside = format!("INSIDE_TYTTYY_{orig_pid}");
+    let hist = wait_for_history(
+        &srv.client,
+        &session_id,
+        &expected_inside,
+        Duration::from_secs(5),
+    );
+    assert!(hist.contains("SEED_LINE"), "seed lost: {hist:?}");
+    srv.kill();
+
+    // 3. Hand off back to a raw PTY via `tyttyy handoff --socket-fd 3 <id>`.
+    let (h_a, h_b) = UnixStream::pair().unwrap();
+    let h_b_fd = h_b.as_raw_fd();
+    let mut handoff_cmd = Command::new(bin_path());
+    handoff_cmd.env("TYTTYY_STATE_DIR", &dir.path).args([
+        "handoff",
+        "--socket-fd",
+        "3",
+        &session_id,
+    ]);
+    unsafe {
+        handoff_cmd.pre_exec(move || {
+            if h_b_fd == 3 {
+                let flags = libc::fcntl(3, libc::F_GETFD);
+                libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+            } else if libc::dup2(h_b_fd, 3) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut handoff_child = handoff_cmd.spawn().unwrap();
+    drop(h_b);
+
+    let (h_frame, h_fd) = recv_frame_with_fd(&h_a).unwrap().unwrap();
+    let handed_fd = h_fd.expect("expected PTY master fd from handoff");
+    match HolderReply::decode(h_frame.tag, &h_frame.body).unwrap() {
+        Some(HolderReply::HandedOff {
+            child_pid,
+            snapshot,
+            name,
+            ..
+        }) => {
+            assert_eq!(child_pid, orig_pid);
+            assert_eq!(name.as_deref(), Some("migrated"));
+            assert!(!snapshot.is_empty());
+        }
+        other => panic!("unexpected handoff reply: {other:?}"),
+    }
+    assert!(handoff_child.wait().unwrap().success());
+
+    // 4. Verify the original shell PID is still alive and interactive on the returned fd.
+    let mut back = unsafe { std::fs::File::from_raw_fd(handed_fd.as_raw_fd()) };
+    std::mem::forget(handed_fd);
+    tyttyy::pty::set_nonblocking(&back).unwrap();
+    back.write_all(b"echo AFTER_HANDOFF_$$\n").unwrap();
+    back.flush().unwrap();
+    let expected_after = format!("AFTER_HANDOFF_{orig_pid}");
+    let mut collected = String::new();
+    let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !collected.contains(&expected_after) {
+        match back.read(&mut buf) {
+            Ok(n) if n > 0 => collected.push_str(&String::from_utf8_lossy(&buf[..n])),
+            _ => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    assert!(
+        collected.contains(&expected_after),
+        "live shell did not respond after handoff: {collected:?}"
+    );
+    back.write_all(b"exit\n").unwrap();
+    drop(back);
+    let _ = rustix::process::waitpid(Some(raw.pid), rustix::process::WaitOptions::empty());
+}

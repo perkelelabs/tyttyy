@@ -86,6 +86,20 @@ pub fn resize_pty(master: &OwnedFd, size: PtySize) -> io::Result<()> {
     Ok(())
 }
 
+pub fn query_winsize(master: &OwnedFd) -> io::Result<PtySize> {
+    let ws = termios::tcgetwinsize(master)?;
+    Ok(PtySize {
+        rows: ws.ws_row.max(1),
+        cols: ws.ws_col.max(1),
+        pixel_width: ws.ws_xpixel,
+        pixel_height: ws.ws_ypixel,
+    })
+}
+
+pub fn is_tty(fd: &OwnedFd) -> bool {
+    termios::isatty(fd)
+}
+
 /// Whether the PTY slave currently has terminal `ECHO` enabled (false for password prompts).
 pub fn echo_enabled(master: &OwnedFd) -> bool {
     termios::tcgetattr(master)
@@ -209,6 +223,16 @@ pub fn kill_process_group(pid: Pid, signal: i32) -> io::Result<()> {
 /// Spawn a detached background process (`tyttyy __holder`) with a ready pipe.
 /// Returns `Ok(())` once the child writes `"ok\n"` to the ready pipe.
 pub fn spawn_detached_holder(exe: &Path, args: &[String], stderr_log: &Path) -> io::Result<()> {
+    spawn_detached_holder_with_fds(exe, args, stderr_log, &[])
+}
+
+/// Like [`spawn_detached_holder`], keeping each descriptor in `inherit_fds` open across exec.
+pub fn spawn_detached_holder_with_fds(
+    exe: &Path,
+    args: &[String],
+    stderr_log: &Path,
+    inherit_fds: &[RawFd],
+) -> io::Result<()> {
     let (read_fd, write_fd) = rustix::pipe::pipe()?;
     rustix::io::fcntl_setfd(&read_fd, FdFlags::CLOEXEC)?;
     // `write_fd` stays inheritable across exec so the holder can report readiness.
@@ -217,6 +241,13 @@ pub fn spawn_detached_holder(exe: &Path, args: &[String], stderr_log: &Path) -> 
         .append(true)
         .open(stderr_log)?;
     let log_fd = log_file.as_raw_fd();
+
+    for &fd in inherit_fds {
+        // SAFETY: caller owns `fd` for the duration of this spawn call.
+        let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+        let flags = rustix::io::fcntl_getfd(borrowed)?;
+        rustix::io::fcntl_setfd(borrowed, flags & !FdFlags::CLOEXEC)?;
+    }
 
     let mut all_args = Vec::with_capacity(args.len() + 3);
     if let Some((first, rest)) = args.split_first() {

@@ -7,12 +7,23 @@
 //! Within a major version, trailing bytes after known fields are ignored, unknown
 //! requests receive `Failed("unknown request")`, and unknown replies are dropped.
 
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, IoSliceMut, Read, Write};
+use std::mem::MaybeUninit;
+#[cfg(unix)]
+use std::os::fd::{BorrowedFd, OwnedFd};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+
+#[cfg(unix)]
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags,
+};
 
 use crate::osc::{BlockedKind, ProgramState, ProgramStatusReport};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 0;
+pub const PROTOCOL_MINOR: u16 = 1;
 
 /// Maximum payload size of one frame (64 MiB).
 pub const MAX_FRAME: usize = 64 << 20;
@@ -206,6 +217,146 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Option<RawFrame>> {
     let req_id = u64::from_le_bytes(payload[1..9].try_into().unwrap());
     let body = payload[9..].to_vec();
     Ok(Some(RawFrame { tag, req_id, body }))
+}
+
+#[cfg(not(target_vendor = "apple"))]
+const SCM_SEND_FLAGS: SendFlags = SendFlags::NOSIGNAL;
+#[cfg(target_vendor = "apple")]
+const SCM_SEND_FLAGS: SendFlags = SendFlags::empty();
+
+#[cfg(not(target_vendor = "apple"))]
+const SCM_RECV_FLAGS: RecvFlags = RecvFlags::CMSG_CLOEXEC;
+#[cfg(target_vendor = "apple")]
+const SCM_RECV_FLAGS: RecvFlags = RecvFlags::empty();
+
+/// Send one framed message over a Unix socket, optionally attaching a file descriptor via
+/// `SCM_RIGHTS`.
+#[cfg(unix)]
+pub fn send_frame_with_fd(
+    stream: &UnixStream,
+    tag: u8,
+    req_id: u64,
+    body: &[u8],
+    fd: Option<BorrowedFd<'_>>,
+) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    rustix::net::sockopt::set_socket_nosigpipe(stream, true)?;
+
+    let payload_len = 1usize
+        .checked_add(8)
+        .and_then(|n| n.checked_add(body.len()))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
+    if payload_len > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "frame exceeds MAX_FRAME",
+        ));
+    }
+
+    let mut frame = Vec::with_capacity(4 + payload_len);
+    frame.extend_from_slice(&(payload_len as u32).to_le_bytes());
+    frame.push(tag);
+    frame.extend_from_slice(&req_id.to_le_bytes());
+    frame.extend_from_slice(body);
+
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary = SendAncillaryBuffer::new(&mut space);
+    let fds;
+    if let Some(fd) = fd {
+        fds = [fd];
+        ancillary.push(SendAncillaryMessage::ScmRights(&fds));
+    }
+    let mut sent = loop {
+        match rustix::net::sendmsg(
+            stream,
+            &[IoSlice::new(&frame)],
+            &mut ancillary,
+            SCM_SEND_FLAGS,
+        ) {
+            Err(rustix::io::Errno::INTR) => continue,
+            other => break other?,
+        }
+    };
+    while sent < frame.len() {
+        match rustix::net::send(stream, &frame[sent..], SCM_SEND_FLAGS) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short write on unix socket",
+                ));
+            }
+            Ok(n) => sent += n,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Receive one framed message over a Unix socket, returning the first ancillary fd if any.
+/// Returns `Ok(None)` on clean EOF before the length header.
+#[cfg(unix)]
+pub fn recv_frame_with_fd(stream: &UnixStream) -> io::Result<Option<(RawFrame, Option<OwnedFd>)>> {
+    let mut received_fds: Vec<OwnedFd> = Vec::new();
+    let recv_exact = |stream: &UnixStream,
+                      dst: &mut [u8],
+                      fds: &mut Vec<OwnedFd>,
+                      allow_eof: bool|
+     -> io::Result<bool> {
+        let mut offset = 0usize;
+        while offset < dst.len() {
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(4))];
+            let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+            let res = match rustix::net::recvmsg(
+                stream,
+                &mut [IoSliceMut::new(&mut dst[offset..])],
+                &mut ancillary,
+                SCM_RECV_FLAGS,
+            ) {
+                Err(rustix::io::Errno::INTR) => continue,
+                other => other?,
+            };
+            for msg in ancillary.drain() {
+                if let RecvAncillaryMessage::ScmRights(iter) = msg {
+                    for fd in iter {
+                        #[cfg(target_vendor = "apple")]
+                        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+                        fds.push(fd);
+                    }
+                }
+            }
+            if res.bytes == 0 {
+                if allow_eof && offset == 0 {
+                    return Ok(false);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading unix socket frame",
+                ));
+            }
+            offset += res.bytes;
+        }
+        Ok(true)
+    };
+
+    let mut len_buf = [0u8; 4];
+    if !recv_exact(stream, &mut len_buf, &mut received_fds, true)? {
+        return Ok(None);
+    }
+    let payload_len = u32::from_le_bytes(len_buf) as usize;
+    if !(9..=MAX_FRAME).contains(&payload_len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid frame length {payload_len}"),
+        ));
+    }
+    let mut payload = vec![0u8; payload_len];
+    recv_exact(stream, &mut payload, &mut received_fds, false)?;
+    let tag = payload[0];
+    let req_id = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+    let body = payload[9..].to_vec();
+    let fd = received_fds.into_iter().next();
+    Ok(Some((RawFrame { tag, req_id, body }, fd)))
 }
 
 // ---- Encoding / decoding helpers --------------------------------------------------------
@@ -623,6 +774,7 @@ pub enum HolderRequest {
     Subscribe {
         enabled: bool,
     },
+    HandOff,
 }
 
 impl HolderRequest {
@@ -681,6 +833,7 @@ impl HolderRequest {
                 e.bool(*enabled);
                 12
             }
+            Self::HandOff => 13,
         };
         (tag, e.finish())
     }
@@ -722,6 +875,7 @@ impl HolderRequest {
             10 => Self::Kill { signal: d.i32()? },
             11 => Self::Forget,
             12 => Self::Subscribe { enabled: d.bool()? },
+            13 => Self::HandOff,
             _ => return Ok(None),
         };
         Ok(Some(req))
@@ -748,6 +902,16 @@ pub enum HolderReply {
         last_input_ack: u64,
     },
     History(Vec<u8>),
+    /// Sent with the PTY master fd attached via `SCM_RIGHTS`.
+    HandedOff {
+        child_pid: u32,
+        size: PtySize,
+        snapshot: Vec<u8>,
+        cwd: Option<String>,
+        command: Vec<String>,
+        name: Option<String>,
+        tags: Vec<(String, String)>,
+    },
     Output {
         offset: u64,
         input_ack: u64,
@@ -812,6 +976,24 @@ impl HolderReply {
                 e.bytes(data);
                 6
             }
+            Self::HandedOff {
+                child_pid,
+                size,
+                snapshot,
+                cwd,
+                command,
+                name,
+                tags,
+            } => {
+                e.u32(*child_pid);
+                e.size(*size);
+                e.bytes(snapshot);
+                e.opt_str(cwd);
+                e.str_vec(command);
+                e.opt_str(name);
+                e.kv_vec(tags);
+                7
+            }
             Self::Output {
                 offset,
                 input_ack,
@@ -874,6 +1056,15 @@ impl HolderReply {
                 last_input_ack: d.u64()?,
             },
             6 => Self::History(d.bytes()?),
+            7 => Self::HandedOff {
+                child_pid: d.u32()?,
+                size: d.size()?,
+                snapshot: d.bytes()?,
+                cwd: d.opt_str()?,
+                command: d.str_vec()?,
+                name: d.opt_str()?,
+                tags: d.kv_vec()?,
+            },
             100 => Self::Output {
                 offset: d.u64()?,
                 input_ack: d.u64()?,
@@ -894,6 +1085,89 @@ impl HolderReply {
             _ => return Ok(None),
         };
         Ok(Some(reply))
+    }
+}
+
+// ---- Adopt Handshake Protocol (1-shot Unix socketpair) --------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdoptRequest {
+    pub child_pid: u32,
+    pub size: PtySize,
+    pub name: Option<String>,
+    pub cwd: Option<String>,
+    pub command: Vec<String>,
+    pub tags: Vec<(String, String)>,
+    pub seed: Vec<u8>,
+}
+
+impl AdoptRequest {
+    pub fn encode(&self) -> (u8, Vec<u8>) {
+        let mut e = Enc::new();
+        e.u32(self.child_pid);
+        e.size(self.size);
+        e.opt_str(&self.name);
+        e.opt_str(&self.cwd);
+        e.str_vec(&self.command);
+        e.kv_vec(&self.tags);
+        e.bytes(&self.seed);
+        (1, e.finish())
+    }
+
+    pub fn decode(tag: u8, body: &[u8]) -> io::Result<Self> {
+        if tag != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected adopt request tag {tag}"),
+            ));
+        }
+        let mut d = Dec::new(body);
+        Ok(Self {
+            child_pid: d.u32()?,
+            size: d.size()?,
+            name: d.opt_str()?,
+            cwd: d.opt_str()?,
+            command: d.str_vec()?,
+            tags: d.kv_vec()?,
+            seed: d.bytes()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdoptReply {
+    Adopted { session_id: String },
+    Failed(String),
+}
+
+impl AdoptReply {
+    pub fn encode(&self) -> (u8, Vec<u8>) {
+        let mut e = Enc::new();
+        let tag = match self {
+            Self::Adopted { session_id } => {
+                e.str(session_id);
+                1
+            }
+            Self::Failed(msg) => {
+                e.str(msg);
+                2
+            }
+        };
+        (tag, e.finish())
+    }
+
+    pub fn decode(tag: u8, body: &[u8]) -> io::Result<Self> {
+        let mut d = Dec::new(body);
+        match tag {
+            1 => Ok(Self::Adopted {
+                session_id: d.str()?,
+            }),
+            2 => Ok(Self::Failed(d.str()?)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected adopt reply tag {tag}"),
+            )),
+        }
     }
 }
 
@@ -1422,5 +1696,82 @@ mod tests {
         let huge = (MAX_FRAME as u32 + 1).to_le_bytes();
         assert!(read_frame(&mut Cursor::new(huge)).is_err());
         assert_eq!(read_frame(&mut Cursor::new([])).unwrap(), None);
+    }
+
+    #[test]
+    fn handoff_and_adopt_roundtrip() {
+        let (tag, body) = HolderRequest::HandOff.encode();
+        assert_eq!(
+            HolderRequest::decode(tag, &body).unwrap(),
+            Some(HolderRequest::HandOff)
+        );
+
+        let handed = HolderReply::HandedOff {
+            child_pid: 4242,
+            size: PtySize {
+                rows: 30,
+                cols: 100,
+                pixel_width: 800,
+                pixel_height: 480,
+            },
+            snapshot: b"\x1b[2Jhello".to_vec(),
+            cwd: Some("/tmp".into()),
+            command: vec!["/bin/sh".into()],
+            name: Some("work".into()),
+            tags: vec![("k".into(), "v".into())],
+        };
+        let (tag, mut body) = handed.encode();
+        body.extend_from_slice(b"trailing");
+        assert_eq!(HolderReply::decode(tag, &body).unwrap(), Some(handed));
+
+        let areq = AdoptRequest {
+            child_pid: 99,
+            size: PtySize::default(),
+            name: Some("mig".into()),
+            cwd: Some("/tmp".into()),
+            command: vec!["/bin/bash".into()],
+            tags: vec![("from".into(), "ptyd".into())],
+            seed: b"seed bytes".to_vec(),
+        };
+        let (tag, mut body) = areq.encode();
+        body.extend_from_slice(b"extra");
+        assert_eq!(AdoptRequest::decode(tag, &body).unwrap(), areq);
+
+        let areply = AdoptReply::Adopted {
+            session_id: "0123456789abcdef".into(),
+        };
+        let (tag, body) = areply.encode();
+        assert_eq!(AdoptReply::decode(tag, &body).unwrap(), areply);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scm_rights_frame_roundtrip() {
+        use std::os::fd::AsFd;
+        let (a, b) = UnixStream::pair().unwrap();
+        let (pr, pw) = rustix::pipe::pipe().unwrap();
+        rustix::io::write(&pw, b"fd-ok").unwrap();
+        drop(pw);
+
+        let (tag, body) = HolderReply::HandedOff {
+            child_pid: 7,
+            size: PtySize::default(),
+            snapshot: vec![1, 2, 3],
+            cwd: None,
+            command: vec!["sh".into()],
+            name: None,
+            tags: vec![],
+        }
+        .encode();
+        send_frame_with_fd(&a, tag, 55, &body, Some(pr.as_fd())).unwrap();
+        drop(pr);
+
+        let (frame, fd) = recv_frame_with_fd(&b).unwrap().unwrap();
+        assert_eq!(frame.req_id, 55);
+        assert_eq!(frame.tag, tag);
+        let fd = fd.expect("expected passed fd");
+        let mut buf = [0u8; 8];
+        let n = rustix::io::read(&fd, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"fd-ok");
     }
 }
