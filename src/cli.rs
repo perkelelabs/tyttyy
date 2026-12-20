@@ -69,7 +69,7 @@ Usage:
   pyttyd spawn [--name NAME] [--cwd DIR] [--tag K=V]... [--rows N] [--cols N] [--attach|-a] [-- CMD [ARGS...]]
   pyttyd serve
   pyttyd list [--json]
-  pyttyd attach <id-or-name> [--viewer|--readonly] [--force-writer] [--detach-key ctrl-\\|ctrl-]|none]
+  pyttyd attach <id-or-name> [--viewer|--readonly] [--detach-keys ctrl-p,ctrl-q|ctrl-]|none]
   pyttyd kill [--signal SIG] [--forget] <id-or-name>
   pyttyd forget <id-or-name>
   pyttyd send <id-or-name> [--enter] <text...>
@@ -258,7 +258,7 @@ fn cmd_spawn(args: Vec<String>) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     if attach {
-        attach_session(&dir, &id, Role::Writer, false, Some(0x1c))
+        attach_session(&dir, &id, Role::Writer, false, default_detach_keys())
     } else {
         println!("{id}");
         Ok(())
@@ -305,27 +305,142 @@ fn cmd_list(args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Default detach sequence: `Ctrl+P, Ctrl+Q` (Docker/Podman style).
+fn default_detach_keys() -> Vec<u8> {
+    vec![0x10, 0x11]
+}
+
+/// Timeout after which a partial detach prefix (for example a lone `Ctrl+P`) is flushed
+/// to the PTY so programs that use that key keep working.
+const DETACH_PREFIX_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Parse a comma-separated detach key specification such as `ctrl-p,ctrl-q`, `ctrl-]`,
+/// `ctrl-a,d`, or `none`.
+pub fn parse_detach_keys(spec: &str) -> Result<Vec<u8>, String> {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for raw in trimmed.split(',') {
+        let token = raw.trim().to_ascii_lowercase();
+        if let Some(rest) = token.strip_prefix("ctrl-") {
+            if rest.len() != 1 {
+                return Err(format!("invalid detach key '{raw}'"));
+            }
+            let ch = rest.as_bytes()[0];
+            let byte = match ch {
+                b'a'..=b'z' => ch - b'a' + 1,
+                b'[' => 0x1b,
+                b'\\' => 0x1c,
+                b']' => 0x1d,
+                b'^' => 0x1e,
+                b'_' => 0x1f,
+                _ => return Err(format!("invalid detach key '{raw}'")),
+            };
+            out.push(byte);
+        } else if token.len() == 1 && token.is_ascii() {
+            out.push(token.as_bytes()[0]);
+        } else {
+            return Err(format!("invalid detach key '{raw}'"));
+        }
+    }
+    Ok(out)
+}
+
+/// Pure streaming filter for multi-byte detach key sequences.
+#[derive(Clone, Debug)]
+pub struct DetachFilter {
+    seq: Vec<u8>,
+    matched: usize,
+    matched_since: Option<Instant>,
+}
+
+impl DetachFilter {
+    pub fn new(seq: Vec<u8>) -> Self {
+        Self {
+            seq,
+            matched: 0,
+            matched_since: None,
+        }
+    }
+
+    /// Feed input bytes and return `(bytes_to_forward, detached)`.
+    pub fn feed(&mut self, input: &[u8], now: Instant) -> (Vec<u8>, bool) {
+        if self.seq.is_empty() {
+            return (input.to_vec(), false);
+        }
+        let mut forward = Vec::with_capacity(input.len());
+        for &b in input {
+            if b == self.seq[self.matched] {
+                if self.matched == 0 {
+                    self.matched_since = Some(now);
+                }
+                self.matched += 1;
+                if self.matched == self.seq.len() {
+                    self.matched = 0;
+                    self.matched_since = None;
+                    return (forward, true);
+                }
+            } else if self.matched > 0 {
+                // Find the longest proper prefix of `seq` that matches the tail of
+                // `seq[..matched] + [b]` so overlapping inputs like `Ctrl+P, Ctrl+P, Ctrl+Q`
+                // forward only the extra `Ctrl+P` and still detach.
+                let mut candidate = self.seq[..self.matched].to_vec();
+                candidate.push(b);
+                let mut keep = 0;
+                for len in (1..=candidate.len().min(self.seq.len())).rev() {
+                    if candidate.ends_with(&self.seq[..len]) {
+                        keep = len;
+                        break;
+                    }
+                }
+                let flush_len = candidate.len() - keep;
+                forward.extend_from_slice(&candidate[..flush_len]);
+                self.matched = keep;
+                self.matched_since = (keep > 0).then_some(now);
+            } else {
+                forward.push(b);
+            }
+        }
+        (forward, false)
+    }
+
+    /// Flush buffered prefix bytes if they have waited at least `timeout`.
+    pub fn flush_expired(&mut self, now: Instant, timeout: Duration) -> Vec<u8> {
+        if self.matched == 0 {
+            return Vec::new();
+        }
+        let Some(since) = self.matched_since else {
+            return Vec::new();
+        };
+        if now.saturating_duration_since(since) >= timeout {
+            let out = self.seq[..self.matched].to_vec();
+            self.matched = 0;
+            self.matched_since = None;
+            out
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 fn cmd_attach(args: Vec<String>) -> Result<(), String> {
     let dir = paths::state_dir().map_err(|e| e.to_string())?;
     let mut target = None;
     let mut role = Role::Writer;
     let mut force_writer = false;
-    let mut detach_key: Option<u8> = Some(0x1c); // Ctrl-\
+    let mut detach_keys = default_detach_keys();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--viewer" | "--readonly" => role = Role::Viewer,
             "--force-writer" => force_writer = true,
-            "--detach-key" => {
+            "--detach-key" | "--detach-keys" => {
                 i += 1;
-                let key = args.get(i).ok_or("missing value for --detach-key")?;
-                detach_key = match key.as_str() {
-                    "ctrl-\\" => Some(0x1c),
-                    "ctrl-]" => Some(0x1d),
-                    "none" => None,
-                    other => return Err(format!("unsupported detach key '{other}'")),
-                };
+                let spec = args.get(i).ok_or("missing value for --detach-keys")?;
+                detach_keys = parse_detach_keys(spec)?;
             }
             other if !other.starts_with('-') && target.is_none() => {
                 target = Some(other.to_owned());
@@ -336,7 +451,7 @@ fn cmd_attach(args: Vec<String>) -> Result<(), String> {
     }
 
     let target = target.ok_or("usage: pyttyd attach <id-or-name>")?;
-    attach_session(&dir, &target, role, force_writer, detach_key)
+    attach_session(&dir, &target, role, force_writer, detach_keys)
 }
 
 fn attach_session(
@@ -344,7 +459,7 @@ fn attach_session(
     target: &str,
     role: Role,
     force_writer: bool,
-    detach_key: Option<u8>,
+    detach_keys: Vec<u8>,
 ) -> Result<(), String> {
     let (id, sock_path) = front::resolve_session_socket(state_dir, target)?;
     let (stream, _) = holder::connect_holder(&sock_path).map_err(|e| e.to_string())?;
@@ -461,6 +576,7 @@ fn attach_session(
     // Forward stdin bytes and SIGWINCH resizes.
     let mut stdin = io::stdin();
     let mut buf = [0u8; 4096];
+    let mut detach_filter = DetachFilter::new(detach_keys);
     let _ = id;
     while !done.load(Ordering::Relaxed) {
         if SIGWINCH_FLAG.swap(false, Ordering::Relaxed)
@@ -469,6 +585,14 @@ fn attach_session(
         {
             let seq = next_seq.fetch_add(1, Ordering::Relaxed);
             let (tag, body) = HolderRequest::Resize { seq, size }.encode();
+            if write_frame(&mut *writer.lock(), tag, 0, &body).is_err() {
+                break;
+            }
+        }
+        let expired = detach_filter.flush_expired(Instant::now(), DETACH_PREFIX_TIMEOUT);
+        if !expired.is_empty() && effective_role == Role::Writer {
+            let seq = next_seq.fetch_add(1, Ordering::Relaxed);
+            let (tag, body) = HolderRequest::Input { seq, data: expired }.encode();
             if write_frame(&mut *writer.lock(), tag, 0, &body).is_err() {
                 break;
             }
@@ -485,21 +609,16 @@ fn attach_session(
         match stdin.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if let Some(dk) = detach_key
-                    && buf[..n].contains(&dk)
-                {
-                    break;
-                }
-                if effective_role == Role::Writer {
+                let (forward, should_detach) = detach_filter.feed(&buf[..n], Instant::now());
+                if !forward.is_empty() && effective_role == Role::Writer {
                     let seq = next_seq.fetch_add(1, Ordering::Relaxed);
-                    let (tag, body) = HolderRequest::Input {
-                        seq,
-                        data: buf[..n].to_vec(),
-                    }
-                    .encode();
+                    let (tag, body) = HolderRequest::Input { seq, data: forward }.encode();
                     if write_frame(&mut *writer.lock(), tag, 0, &body).is_err() {
                         break;
                     }
+                }
+                if should_detach {
+                    break;
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -1042,4 +1161,71 @@ fn sessions_to_json(sessions: &[SessionSummary]) -> String {
     }
     out.push(']');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_detach_keys_variants() {
+        assert_eq!(
+            parse_detach_keys("ctrl-p,ctrl-q").unwrap(),
+            vec![0x10, 0x11]
+        );
+        assert_eq!(
+            parse_detach_keys("CTRL-P, CTRL-Q").unwrap(),
+            vec![0x10, 0x11]
+        );
+        assert_eq!(parse_detach_keys("ctrl-]").unwrap(), vec![0x1d]);
+        assert_eq!(parse_detach_keys("ctrl-\\").unwrap(), vec![0x1c]);
+        assert_eq!(parse_detach_keys("ctrl-a,d").unwrap(), vec![0x01, b'd']);
+        assert_eq!(parse_detach_keys("none").unwrap(), Vec::<u8>::new());
+        assert!(parse_detach_keys("ctrl-nope").is_err());
+    }
+
+    #[test]
+    fn detach_filter_ctrl_p_ctrl_q_same_and_split_reads() {
+        let t0 = Instant::now();
+        let mut f = DetachFilter::new(vec![0x10, 0x11]);
+        assert_eq!(f.feed(b"hi\x10\x11", t0), (b"hi".to_vec(), true));
+
+        assert_eq!(f.feed(&[0x10], t0), (vec![], false));
+        assert_eq!(
+            f.feed(&[0x11], t0 + Duration::from_millis(100)),
+            (vec![], true)
+        );
+    }
+
+    #[test]
+    fn detach_filter_non_matching_second_key_flushes_ctrl_p() {
+        let t0 = Instant::now();
+        let mut f = DetachFilter::new(vec![0x10, 0x11]);
+        assert_eq!(f.feed(&[0x10], t0), (vec![], false));
+        assert_eq!(f.feed(b"x", t0), (vec![0x10, b'x'], false));
+    }
+
+    #[test]
+    fn detach_filter_repeated_ctrl_p_then_ctrl_q() {
+        let t0 = Instant::now();
+        let mut f = DetachFilter::new(vec![0x10, 0x11]);
+        assert_eq!(f.feed(&[0x10], t0), (vec![], false));
+        assert_eq!(f.feed(&[0x10], t0), (vec![0x10], false));
+        assert_eq!(f.feed(&[0x11], t0), (vec![], true));
+    }
+
+    #[test]
+    fn detach_filter_flushes_lone_ctrl_p_after_timeout() {
+        let t0 = Instant::now();
+        let mut f = DetachFilter::new(vec![0x10, 0x11]);
+        assert_eq!(f.feed(&[0x10], t0), (vec![], false));
+        assert_eq!(
+            f.flush_expired(t0 + Duration::from_millis(500), DETACH_PREFIX_TIMEOUT),
+            vec![]
+        );
+        assert_eq!(
+            f.flush_expired(t0 + DETACH_PREFIX_TIMEOUT, DETACH_PREFIX_TIMEOUT),
+            vec![0x10]
+        );
+    }
 }

@@ -1015,8 +1015,8 @@ fn interactive_attach_over_real_pty() {
         "outer PTY never received echoed output: {collected:?}"
     );
 
-    // Send Ctrl-\ (0x1c) to detach cleanly.
-    master_file.write_all(&[0x1c]).unwrap();
+    // Send Ctrl+P, Ctrl+Q (0x10, 0x11) to detach cleanly.
+    master_file.write_all(&[0x10, 0x11]).unwrap();
     master_file.flush().unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -1027,7 +1027,7 @@ fn interactive_attach_over_real_pty() {
         }
         assert!(
             Instant::now() < deadline,
-            "pyttyd attach did not detach on Ctrl-\\"
+            "pyttyd attach did not detach on Ctrl+P, Ctrl+Q"
         );
         thread::sleep(Duration::from_millis(20));
     }
