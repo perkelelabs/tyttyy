@@ -2040,3 +2040,86 @@ fn attached_and_process_info_expose_pids_and_wrapped_names() {
     });
     srv.kill();
 }
+
+#[test]
+fn rapid_spawn_and_attach_with_subscribe_keeps_all_writers() {
+    let dir = TestDir::new("sub-race");
+    let srv = ServeProc::start(&dir.path, &[]);
+    let _ = srv.client.call(ClientRequest::Hello {
+        major: PROTOCOL_MAJOR,
+        minor: PROTOCOL_MINOR,
+    });
+    match srv
+        .client
+        .call(ClientRequest::Subscribe { events: EVENT_ALL })
+        .unwrap()
+    {
+        ClientReply::Ok => {}
+        other => panic!("unexpected subscribe reply: {other:?}"),
+    }
+
+    let count = 20;
+    let mut ids = Vec::with_capacity(count);
+    for i in 0..count {
+        let summary = match srv
+            .client
+            .call(ClientRequest::Spawn {
+                name: Some(format!("race-{i}")),
+                command: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+                cwd: Some("/tmp".into()),
+                env: vec![],
+                size: PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+                tags: vec![],
+            })
+            .unwrap()
+        {
+            ClientReply::Spawned(s) => s,
+            other => panic!("spawn {i} failed: {other:?}"),
+        };
+        match srv
+            .client
+            .call(ClientRequest::Attach {
+                session: summary.id.clone(),
+                role: Role::Writer,
+                from_offset: 0,
+                force_writer: false,
+                want_snapshot: false,
+                client_key: format!("client-race-{i}"),
+            })
+            .unwrap()
+        {
+            ClientReply::Attached { role, .. } => assert_eq!(role, Role::Writer),
+            other => panic!("attach {i} failed: {other:?}"),
+        }
+        ids.push(summary.id);
+    }
+
+    // Give the inotify watcher time to process any queued session events.
+    thread::sleep(Duration::from_millis(200));
+
+    let sessions = match srv.client.call(ClientRequest::Sessions).unwrap() {
+        ClientReply::Sessions(list) => list,
+        other => panic!("unexpected sessions reply: {other:?}"),
+    };
+    assert_eq!(sessions.len(), count);
+    for s in &sessions {
+        assert!(
+            s.has_writer,
+            "session {} lost its writer after concurrent subscribe/attach",
+            s.id
+        );
+    }
+
+    for id in ids {
+        let _ = srv.client.call(ClientRequest::Kill {
+            session: id,
+            signal: libc::SIGKILL,
+        });
+    }
+    srv.kill();
+}

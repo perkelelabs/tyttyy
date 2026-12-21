@@ -254,13 +254,23 @@ impl FrontShared {
             dead: AtomicBool::new(false),
         });
 
-        let subscribe = self.subscribed_mask.load(Ordering::Relaxed) != 0;
-        if subscribe {
-            let _ = link.send_no_wait(HolderRequest::Subscribe { enabled: true });
-        }
-
-        let old = self.holders.lock().insert(session_id.clone(), link.clone());
-        if let Some(prev) = old {
+        let dead_prev = {
+            let mut map = self.holders.lock();
+            if let Some(existing) = map.get(&session_id)
+                && !existing.dead.load(Ordering::Relaxed)
+            {
+                let existing = existing.clone();
+                drop(map);
+                let _ = link
+                    .writer
+                    .lock()
+                    .get_ref()
+                    .shutdown(std::net::Shutdown::Both);
+                return Ok(existing);
+            }
+            map.insert(session_id.clone(), link.clone())
+        };
+        if let Some(prev) = dead_prev {
             prev.dead.store(true, Ordering::Relaxed);
             let _ = prev
                 .writer
@@ -350,6 +360,10 @@ impl FrontShared {
                 map.remove(&reader_link.session_id);
             }
         });
+
+        if self.subscribed_mask.load(Ordering::Relaxed) != 0 {
+            let _ = link.send_no_wait(HolderRequest::Subscribe { enabled: true });
+        }
 
         Ok(link)
     }
