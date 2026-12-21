@@ -15,12 +15,20 @@ Maximum frame payload is `64 MiB`.
 ## Versioning and forward compatibility
 
 - Connections start with `Hello { major: u16, minor: u16 }`.
-- Current version: `major = 1`, `minor = 0`.
+- Current version: `major = 1`, `minor = 2`.
 - Mismatched major version is rejected with `Failed`.
 - Within a major version:
   - Unknown request tags return `Failed("unknown request")`.
   - Unknown reply/event tags are dropped by the receiver.
   - Trailing bytes after known fields are ignored so messages can grow in minor versions.
+
+### Minor version history
+
+| Minor | Changes |
+|---|---|
+| `1.0` | Base holder/client protocol, OSC 7501 status reports, UDP transport |
+| `1.1` | Live session migration: holder `HandOff` (tag 13) / `HandedOff` (tag 7, `SCM_RIGHTS`) and `adopt`/`handoff` handshake |
+| `1.2` | `ProcessInfo` (holder tags 14/8, client tags 15/9) and trailing `child_pid: u32` on `Attached` |
 
 ## Holder protocol (Unix socket, one session)
 
@@ -42,6 +50,8 @@ Requests (client -> holder):
 | 10 | `Kill` | `signal: i32` |
 | 11 | `Forget` | (empty) |
 | 12 | `Subscribe` | `enabled: bool` |
+| 13 | `HandOff` | (empty) |
+| 14 | `ProcessInfo` | (empty) |
 
 Replies and unsolicited messages (holder -> client):
 
@@ -51,8 +61,10 @@ Replies and unsolicited messages (holder -> client):
 | 2 | `Ok` | no | (empty) |
 | 3 | `Failed` | no | `message: str` |
 | 4 | `Info` | no | `summary: SessionSummary` |
-| 5 | `Attached` | no | `role: u8, offset: u64, snapshot: Option<bytes>, replay: bytes, echo_enabled: bool, size: PtySize, last_input_ack: u64` |
+| 5 | `Attached` | no | `role: u8, offset: u64, snapshot: Option<bytes>, replay: bytes, echo_enabled: bool, size: PtySize, last_input_ack: u64, child_pid: u32` (trailing `child_pid` optional for 1.1 and earlier) |
 | 6 | `History` | no | `data: bytes` |
+| 7 | `HandedOff` | no | `child_pid: u32, size: PtySize, snapshot: bytes, cwd: Option<str>, command: Vec<str>, name: Option<str>, tags: Vec<(str, str)>` (PTY master fd via `SCM_RIGHTS`) |
+| 8 | `ProcessInfo` | no | `child_pid: u32, foreground_pid: u32, foreground_name: Option<str>, foreground_names: Vec<str>, cwd: Option<str>` |
 | 100 | `Output` | yes | `offset: u64, input_ack: u64, echo_enabled: bool, data: bytes` |
 | 101 | `EchoAck` | yes | `input_ack: u64, echo_enabled: bool` |
 | 102 | `Resync` | yes | `offset: u64, snapshot: bytes, echo_enabled: bool, size: PtySize` |
@@ -78,6 +90,7 @@ Requests (client -> front):
 | 12 | `Kill` | `session: str, signal: i32` |
 | 13 | `Forget` | `session: str` |
 | 14 | `OpenUdp` | `bind_ip: Option<str>` |
+| 15 | `ProcessInfo` | `session: str` |
 
 Replies and unsolicited messages (front -> client):
 
@@ -88,9 +101,10 @@ Replies and unsolicited messages (front -> client):
 | 3 | `Failed` | no | `message: str` |
 | 4 | `Spawned` | no | `summary: SessionSummary` |
 | 5 | `Sessions` | no | `sessions: Vec<SessionSummary>` |
-| 6 | `Attached` | no | `session: str, role: u8, offset: u64, snapshot: Option<bytes>, replay: bytes, echo_enabled: bool, size: PtySize, last_input_ack: u64` |
+| 6 | `Attached` | no | `session: str, role: u8, offset: u64, snapshot: Option<bytes>, replay: bytes, echo_enabled: bool, size: PtySize, last_input_ack: u64, child_pid: u32` (trailing `child_pid` optional for 1.1 and earlier) |
 | 7 | `History` | no | `session: str, data: bytes` |
 | 8 | `UdpReady` | no | `port: u16, key: [u8; 32]` |
+| 9 | `ProcessInfo` | no | `session: str, child_pid: u32, foreground_pid: u32, foreground_name: Option<str>, foreground_names: Vec<str>, cwd: Option<str>` |
 | 100 | `Output` | yes | `session: str, offset: u64, input_ack: u64, echo_enabled: bool, data: bytes` |
 | 101 | `EchoAck` | yes | `session: str, input_ack: u64, echo_enabled: bool` |
 | 102 | `Resync` | yes | `session: str, offset: u64, snapshot: bytes, echo_enabled: bool, size: PtySize` |

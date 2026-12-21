@@ -18,8 +18,8 @@ use crate::osc::{BlockedKind, ProgramState, ProgramStatusReport};
 use crate::paths;
 use crate::proto::{
     AdoptReply, AdoptRequest, ClientReply, ClientRequest, EVENT_ALL, HolderReply, HolderRequest,
-    PtySize, Role, SessionEvent, SessionLifecycle, SessionSummary, read_frame, recv_frame_with_fd,
-    send_frame_with_fd, write_frame,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, PtySize, Role, SessionEvent, SessionLifecycle, SessionSummary,
+    read_frame, recv_frame_with_fd, send_frame_with_fd, write_frame,
 };
 use crate::remote_cli::RemoteFront;
 
@@ -182,7 +182,10 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "-V" | "--version" | "version" => {
-            println!("tyttyy {}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "tyttyy {} (protocol {PROTOCOL_MAJOR}.{PROTOCOL_MINOR})",
+                env!("CARGO_PKG_VERSION")
+            );
             Ok(())
         }
         other => Err(format!(

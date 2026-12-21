@@ -50,7 +50,20 @@ SSH stdio fallback).
 - `tyttyy tail <id-or-name> [--follow|-f] [--bytes N]`
 - `tyttyy report [--session ID] --state <state> [--kind <kind>] [--progress N] [--app NAME] [--title TEXT] [--msg TEXT]`
 
-## Building and devng
+## Versioning and compatibility
+
+`tyttyy` uses two independent version numbers:
+
+- **Release version** (`vX.Y.Z`, git tags): tracks releases of the `tyttyy` binary.
+- **Wire protocol version** (`major.minor`): negotiated on every `Hello` handshake and
+  printed by `tyttyy --version` (for example, `tyttyy 0.1.0 (protocol 1.2)`).
+
+Clients and servers with the same `major` protocol version stay wire-compatible. New
+features raise `minor` (`1.0` base, `1.1` live `adopt`/`handoff`, `1.2` `ProcessInfo`),
+and clients check `minor` to enable optional capabilities. Breaking wire changes raise
+`major`.
+
+## Building and testing
 
 All builds and tests run inside Podman using cached volumes:
 
