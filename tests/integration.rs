@@ -1953,3 +1953,90 @@ fn adopt_and_handoff_roundtrip_preserves_live_shell() {
     drop(back);
     let _ = rustix::process::waitpid(Some(raw.pid), rustix::process::WaitOptions::empty());
 }
+
+#[test]
+fn attached_and_process_info_expose_pids_and_wrapped_names() {
+    let dir = TestDir::new("procinfo");
+    let srv = ServeProc::start(&dir.path, &[]);
+
+    let summary = match srv
+        .client
+        .call(ClientRequest::Spawn {
+            name: Some("procinfo".into()),
+            command: vec!["/bin/sh".into()],
+            cwd: Some("/tmp".into()),
+            env: vec![],
+            size: PtySize::default(),
+            tags: vec![],
+        })
+        .unwrap()
+    {
+        ClientReply::Spawned(s) => s,
+        other => panic!("unexpected spawn reply: {other:?}"),
+    };
+
+    let attached_pid = match srv
+        .client
+        .call(ClientRequest::Attach {
+            session: summary.id.clone(),
+            role: Role::Writer,
+            from_offset: 0,
+            force_writer: false,
+            want_snapshot: false,
+            client_key: "procinfo-test".into(),
+        })
+        .unwrap()
+    {
+        ClientReply::Attached { child_pid, .. } => child_pid,
+        other => panic!("unexpected attach reply: {other:?}"),
+    };
+    assert!(attached_pid > 0, "expected nonzero child_pid from Attached");
+
+    // Run a foreground wrapper subshell that spawns `sleep` in the same process group.
+    srv.client
+        .call(ClientRequest::Input {
+            session: summary.id.clone(),
+            seq: 1,
+            data: b"sh -c 'sleep 30'\n".to_vec(),
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_wrapped = false;
+    let mut last_reply = None;
+    while Instant::now() < deadline {
+        let reply = srv
+            .client
+            .call(ClientRequest::ProcessInfo {
+                session: summary.id.clone(),
+            })
+            .unwrap();
+        if let ClientReply::ProcessInfo {
+            child_pid,
+            foreground_pid,
+            ref foreground_names,
+            ref cwd,
+            ..
+        } = reply
+            && child_pid == attached_pid
+            && foreground_pid > 0
+            && foreground_names.iter().any(|n| n == "sleep")
+            && cwd.as_deref() == Some("/tmp")
+        {
+            saw_wrapped = true;
+            break;
+        }
+        last_reply = Some(reply);
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        saw_wrapped,
+        "ProcessInfo did not expose wrapped foreground sleep process: {last_reply:?}"
+    );
+
+    let _ = srv.client.call(ClientRequest::Kill {
+        session: summary.id,
+        signal: libc::SIGKILL,
+    });
+    srv.kill();
+}

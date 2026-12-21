@@ -172,7 +172,8 @@ impl FrontShared {
                 | ClientReply::EchoAck { session, .. }
                 | ClientReply::Resync { session, .. }
                 | ClientReply::Attached { session, .. }
-                | ClientReply::History { session, .. } => udp::channel_for_session(session),
+                | ClientReply::History { session, .. }
+                | ClientReply::ProcessInfo { session, .. } => udp::channel_for_session(session),
                 ClientReply::Event(ev) => udp::channel_for_session(ev.session_id()),
                 _ => 0,
             };
@@ -586,6 +587,7 @@ fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequ
                     echo_enabled,
                     size,
                     last_input_ack,
+                    child_pid,
                 }) => shared.send_client(
                     req_id,
                     ClientReply::Attached {
@@ -597,6 +599,7 @@ fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequ
                         echo_enabled,
                         size,
                         last_input_ack,
+                        child_pid,
                     },
                 ),
                 Ok(HolderReply::Failed(msg)) => {
@@ -751,6 +754,36 @@ fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequ
                 Err(err) => shared.send_stdio_only(req_id, ClientReply::Failed(err.to_string())),
             }
         }
+        ClientRequest::ProcessInfo { session } => match shared.get_or_connect(&session) {
+            Ok(link) => match link.call(HolderRequest::ProcessInfo) {
+                Ok(HolderReply::ProcessInfo {
+                    child_pid,
+                    foreground_pid,
+                    foreground_name,
+                    foreground_names,
+                    cwd,
+                }) => shared.send_client(
+                    req_id,
+                    ClientReply::ProcessInfo {
+                        session: link.session_id.clone(),
+                        child_pid,
+                        foreground_pid,
+                        foreground_name,
+                        foreground_names,
+                        cwd,
+                    },
+                ),
+                Ok(HolderReply::Failed(msg)) => {
+                    shared.send_client(req_id, ClientReply::Failed(msg))
+                }
+                Ok(_) => shared.send_client(
+                    req_id,
+                    ClientReply::Failed("unexpected process info reply".into()),
+                ),
+                Err(err) => shared.send_client(req_id, ClientReply::Failed(err.to_string())),
+            },
+            Err(msg) => shared.send_client(req_id, ClientReply::Failed(msg)),
+        },
     }
 }
 

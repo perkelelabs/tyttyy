@@ -107,13 +107,16 @@ pub fn echo_enabled(master: &OwnedFd) -> bool {
         .unwrap_or(true)
 }
 
-/// Return the name of the foreground process group leader on the PTY, if available.
-pub fn foreground_process(master: &OwnedFd) -> Option<String> {
-    let pgrp = termios::tcgetpgrp(master).ok()?;
-    let pid = pgrp.as_raw_pid();
-    if pid <= 0 {
-        return None;
-    }
+/// Metadata about the foreground process group on a PTY.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForegroundInfo {
+    pub pid: u32,
+    pub name: String,
+    pub names: Vec<String>,
+}
+
+/// Return the short executable name (`comm`) of `pid`, if readable.
+pub fn process_name(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
@@ -126,7 +129,7 @@ pub fn foreground_process(master: &OwnedFd) -> Option<String> {
         let size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
         let written = unsafe {
             libc::proc_pidinfo(
-                pid,
+                i32::try_from(pid).ok()?,
                 libc::PROC_PIDTBSDINFO,
                 0,
                 info.as_mut_ptr().cast(),
@@ -151,6 +154,79 @@ pub fn foreground_process(master: &OwnedFd) -> Option<String> {
         let _ = pid;
         None
     }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_stat_pgrp(stat: &str) -> Option<u32> {
+    let close = stat.rfind(')')?;
+    let rest = stat.get(close + 1..)?;
+    rest.split_ascii_whitespace().nth(2)?.parse::<u32>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn process_pgrp(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_stat_pgrp(&stat)
+}
+
+#[cfg(target_os = "linux")]
+fn process_group_names(leader: u32) -> Option<Vec<String>> {
+    use std::collections::{HashSet, VecDeque};
+
+    let mut names = vec![process_name(leader)?];
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(leader);
+    queue.push_back(leader);
+
+    while let Some(pid) = queue.pop_front() {
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for entry in tasks.flatten() {
+            let Ok(children) = std::fs::read_to_string(entry.path().join("children")) else {
+                continue;
+            };
+            for child in children
+                .split_ascii_whitespace()
+                .filter_map(|s| s.parse::<u32>().ok())
+            {
+                if visited.len() >= 64 {
+                    return Some(names);
+                }
+                if !visited.insert(child) {
+                    continue;
+                }
+                if process_pgrp(child) != Some(leader) {
+                    continue;
+                }
+                if let Some(name) = process_name(child)
+                    && !names.contains(&name)
+                {
+                    names.push(name);
+                }
+                queue.push_back(child);
+            }
+        }
+    }
+    Some(names)
+}
+
+/// Return PID, name, and process-group names of the foreground process group on the PTY.
+pub fn foreground_info(master: &OwnedFd) -> Option<ForegroundInfo> {
+    let pgrp = termios::tcgetpgrp(master).ok()?;
+    let pid = u32::try_from(pgrp.as_raw_pid()).ok().filter(|&p| p > 0)?;
+    let name = process_name(pid)?;
+    #[cfg(target_os = "linux")]
+    let names = process_group_names(pid).unwrap_or_else(|| vec![name.clone()]);
+    #[cfg(not(target_os = "linux"))]
+    let names = vec![name.clone()];
+    Some(ForegroundInfo { pid, name, names })
+}
+
+/// Return the name of the foreground process group leader on the PTY, if available.
+pub fn foreground_process(master: &OwnedFd) -> Option<String> {
+    foreground_info(master).map(|info| info.name)
 }
 
 /// Return the current working directory of `pid`, if readable.

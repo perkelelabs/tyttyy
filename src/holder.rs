@@ -900,6 +900,7 @@ fn handle_holder_request(
                     echo_enabled: inner.echo_enabled,
                     size: inner.size,
                     last_input_ack: inner.sm.last_input_ack(),
+                    child_pid: shared.child_pid.as_raw_pid().unsigned_abs(),
                 };
                 let already_exited = match inner.sm.lifecycle() {
                     SessionLifecycle::Exited(status) => Some(status),
@@ -1133,6 +1134,30 @@ fn handle_holder_request(
                 c.close();
             }
             handle.push_reply_with_master(req_id, reply, true);
+        }
+        HolderRequest::ProcessInfo => {
+            let child_pid = shared.child_pid.as_raw_pid().unsigned_abs();
+            let fg = pty::foreground_info(&shared.master);
+            let cwd = fg
+                .as_ref()
+                .and_then(|f| pty::process_cwd(f.pid))
+                .or_else(|| pty::process_cwd(child_pid))
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| shared.cwd.clone());
+            {
+                let mut inner = shared.inner.lock();
+                inner.foreground_process = fg.as_ref().map(|f| f.name.clone());
+            }
+            handle.push_reply(
+                req_id,
+                HolderReply::ProcessInfo {
+                    child_pid,
+                    foreground_pid: fg.as_ref().map_or(0, |f| f.pid),
+                    foreground_name: fg.as_ref().map(|f| f.name.clone()),
+                    foreground_names: fg.map_or_else(Vec::new, |f| f.names),
+                    cwd,
+                },
+            );
         }
     }
 }

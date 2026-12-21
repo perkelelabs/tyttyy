@@ -23,7 +23,7 @@ use rustix::net::{
 use crate::osc::{BlockedKind, ProgramState, ProgramStatusReport};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 1;
+pub const PROTOCOL_MINOR: u16 = 2;
 
 /// Maximum payload size of one frame (64 MiB).
 pub const MAX_FRAME: usize = 64 << 20;
@@ -775,6 +775,7 @@ pub enum HolderRequest {
         enabled: bool,
     },
     HandOff,
+    ProcessInfo,
 }
 
 impl HolderRequest {
@@ -834,6 +835,7 @@ impl HolderRequest {
                 12
             }
             Self::HandOff => 13,
+            Self::ProcessInfo => 14,
         };
         (tag, e.finish())
     }
@@ -876,6 +878,7 @@ impl HolderRequest {
             11 => Self::Forget,
             12 => Self::Subscribe { enabled: d.bool()? },
             13 => Self::HandOff,
+            14 => Self::ProcessInfo,
             _ => return Ok(None),
         };
         Ok(Some(req))
@@ -900,6 +903,7 @@ pub enum HolderReply {
         echo_enabled: bool,
         size: PtySize,
         last_input_ack: u64,
+        child_pid: u32,
     },
     History(Vec<u8>),
     /// Sent with the PTY master fd attached via `SCM_RIGHTS`.
@@ -911,6 +915,13 @@ pub enum HolderReply {
         command: Vec<String>,
         name: Option<String>,
         tags: Vec<(String, String)>,
+    },
+    ProcessInfo {
+        child_pid: u32,
+        foreground_pid: u32,
+        foreground_name: Option<String>,
+        foreground_names: Vec<String>,
+        cwd: Option<String>,
     },
     Output {
         offset: u64,
@@ -962,6 +973,7 @@ impl HolderReply {
                 echo_enabled,
                 size,
                 last_input_ack,
+                child_pid,
             } => {
                 e.u8(role.to_u8());
                 e.u64(*offset);
@@ -970,6 +982,7 @@ impl HolderReply {
                 e.bool(*echo_enabled);
                 e.size(*size);
                 e.u64(*last_input_ack);
+                e.u32(*child_pid);
                 5
             }
             Self::History(data) => {
@@ -993,6 +1006,20 @@ impl HolderReply {
                 e.opt_str(name);
                 e.kv_vec(tags);
                 7
+            }
+            Self::ProcessInfo {
+                child_pid,
+                foreground_pid,
+                foreground_name,
+                foreground_names,
+                cwd,
+            } => {
+                e.u32(*child_pid);
+                e.u32(*foreground_pid);
+                e.opt_str(foreground_name);
+                e.str_vec(foreground_names);
+                e.opt_str(cwd);
+                8
             }
             Self::Output {
                 offset,
@@ -1054,6 +1081,7 @@ impl HolderReply {
                 echo_enabled: d.bool()?,
                 size: d.size()?,
                 last_input_ack: d.u64()?,
+                child_pid: if d.remaining() >= 4 { d.u32()? } else { 0 },
             },
             6 => Self::History(d.bytes()?),
             7 => Self::HandedOff {
@@ -1064,6 +1092,13 @@ impl HolderReply {
                 command: d.str_vec()?,
                 name: d.opt_str()?,
                 tags: d.kv_vec()?,
+            },
+            8 => Self::ProcessInfo {
+                child_pid: d.u32()?,
+                foreground_pid: d.u32()?,
+                foreground_name: d.opt_str()?,
+                foreground_names: d.str_vec()?,
+                cwd: d.opt_str()?,
             },
             100 => Self::Output {
                 offset: d.u64()?,
@@ -1234,6 +1269,9 @@ pub enum ClientRequest {
     OpenUdp {
         bind_ip: Option<String>,
     },
+    ProcessInfo {
+        session: String,
+    },
 }
 
 impl ClientRequest {
@@ -1326,6 +1364,10 @@ impl ClientRequest {
                 e.opt_str(bind_ip);
                 14
             }
+            Self::ProcessInfo { session } => {
+                e.str(session);
+                15
+            }
         };
         (tag, e.finish())
     }
@@ -1391,6 +1433,7 @@ impl ClientRequest {
             14 => Self::OpenUdp {
                 bind_ip: d.opt_str()?,
             },
+            15 => Self::ProcessInfo { session: d.str()? },
             _ => return Ok(None),
         };
         Ok(Some(req))
@@ -1416,6 +1459,7 @@ pub enum ClientReply {
         echo_enabled: bool,
         size: PtySize,
         last_input_ack: u64,
+        child_pid: u32,
     },
     History {
         session: String,
@@ -1424,6 +1468,14 @@ pub enum ClientReply {
     UdpReady {
         port: u16,
         key: [u8; 32],
+    },
+    ProcessInfo {
+        session: String,
+        child_pid: u32,
+        foreground_pid: u32,
+        foreground_name: Option<String>,
+        foreground_names: Vec<String>,
+        cwd: Option<String>,
     },
     Output {
         session: String,
@@ -1481,6 +1533,7 @@ impl ClientReply {
                 echo_enabled,
                 size,
                 last_input_ack,
+                child_pid,
             } => {
                 e.str(session);
                 e.u8(role.to_u8());
@@ -1490,6 +1543,7 @@ impl ClientReply {
                 e.bool(*echo_enabled);
                 e.size(*size);
                 e.u64(*last_input_ack);
+                e.u32(*child_pid);
                 6
             }
             Self::History { session, data } => {
@@ -1501,6 +1555,22 @@ impl ClientReply {
                 e.u16(*port);
                 e.0.extend_from_slice(key);
                 8
+            }
+            Self::ProcessInfo {
+                session,
+                child_pid,
+                foreground_pid,
+                foreground_name,
+                foreground_names,
+                cwd,
+            } => {
+                e.str(session);
+                e.u32(*child_pid);
+                e.u32(*foreground_pid);
+                e.opt_str(foreground_name);
+                e.str_vec(foreground_names);
+                e.opt_str(cwd);
+                9
             }
             Self::Output {
                 session,
@@ -1576,6 +1646,7 @@ impl ClientReply {
                 echo_enabled: d.bool()?,
                 size: d.size()?,
                 last_input_ack: d.u64()?,
+                child_pid: if d.remaining() >= 4 { d.u32()? } else { 0 },
             },
             7 => Self::History {
                 session: d.str()?,
@@ -1588,6 +1659,14 @@ impl ClientReply {
                 key.copy_from_slice(key_slice);
                 Self::UdpReady { port, key }
             }
+            9 => Self::ProcessInfo {
+                session: d.str()?,
+                child_pid: d.u32()?,
+                foreground_pid: d.u32()?,
+                foreground_name: d.opt_str()?,
+                foreground_names: d.str_vec()?,
+                cwd: d.opt_str()?,
+            },
             100 => Self::Output {
                 session: d.str()?,
                 offset: d.u64()?,
@@ -1773,5 +1852,93 @@ mod tests {
         let mut buf = [0u8; 8];
         let n = rustix::io::read(&fd, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"fd-ok");
+    }
+
+    #[test]
+    fn attached_child_pid_and_process_info_roundtrip() {
+        let h_att = HolderReply::Attached {
+            role: Role::Writer,
+            offset: 12,
+            snapshot: Some(b"snap".to_vec()),
+            replay: b"rep".to_vec(),
+            echo_enabled: true,
+            size: PtySize::default(),
+            last_input_ack: 3,
+            child_pid: 4321,
+        };
+        let (tag, body) = h_att.encode();
+        assert_eq!(HolderReply::decode(tag, &body).unwrap(), Some(h_att));
+        // Backward compatibility: older v1.1 frame without trailing child_pid decodes as 0.
+        let mut old_holder = HolderReply::Attached {
+            role: Role::Writer,
+            offset: 12,
+            snapshot: Some(b"snap".to_vec()),
+            replay: b"rep".to_vec(),
+            echo_enabled: true,
+            size: PtySize::default(),
+            last_input_ack: 3,
+            child_pid: 0,
+        };
+        let (old_tag, old_body) = old_holder.encode();
+        let old_body = &old_body[..old_body.len() - 4];
+        if let HolderReply::Attached { child_pid, .. } = &mut old_holder {
+            *child_pid = 0;
+        }
+        assert_eq!(
+            HolderReply::decode(old_tag, old_body).unwrap(),
+            Some(old_holder)
+        );
+
+        let c_att = ClientReply::Attached {
+            session: "0123456789abcdef".into(),
+            role: Role::Viewer,
+            offset: 9,
+            snapshot: None,
+            replay: vec![],
+            echo_enabled: false,
+            size: PtySize::default(),
+            last_input_ack: 0,
+            child_pid: 9876,
+        };
+        let (tag, body) = c_att.encode();
+        assert_eq!(ClientReply::decode(tag, &body).unwrap(), Some(c_att));
+        let old_c_body = &body[..body.len() - 4];
+        match ClientReply::decode(tag, old_c_body).unwrap() {
+            Some(ClientReply::Attached { child_pid, .. }) => assert_eq!(child_pid, 0),
+            other => panic!("unexpected decoded reply: {other:?}"),
+        }
+
+        let (tag, body) = HolderRequest::ProcessInfo.encode();
+        assert_eq!(
+            HolderRequest::decode(tag, &body).unwrap(),
+            Some(HolderRequest::ProcessInfo)
+        );
+        let h_info = HolderReply::ProcessInfo {
+            child_pid: 100,
+            foreground_pid: 200,
+            foreground_name: Some("tokenhub".into()),
+            foreground_names: vec!["tokenhub".into(), "agy".into()],
+            cwd: Some("/tmp".into()),
+        };
+        let (tag, mut body) = h_info.encode();
+        body.extend_from_slice(b"future");
+        assert_eq!(HolderReply::decode(tag, &body).unwrap(), Some(h_info));
+
+        let c_req = ClientRequest::ProcessInfo {
+            session: "0123456789abcdef".into(),
+        };
+        let (tag, body) = c_req.encode();
+        assert_eq!(ClientRequest::decode(tag, &body).unwrap(), Some(c_req));
+        let c_info = ClientReply::ProcessInfo {
+            session: "0123456789abcdef".into(),
+            child_pid: 100,
+            foreground_pid: 200,
+            foreground_name: Some("tokenhub".into()),
+            foreground_names: vec!["tokenhub".into(), "agy".into()],
+            cwd: Some("/tmp".into()),
+        };
+        let (tag, mut body) = c_info.encode();
+        body.extend_from_slice(b"future");
+        assert_eq!(ClientReply::decode(tag, &body).unwrap(), Some(c_info));
     }
 }
