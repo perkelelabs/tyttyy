@@ -1,10 +1,10 @@
 //! End-to-end integration tests for `tyttyy` (holder + front + CLI).
 
-use std::io::{BufReader, BufWriter};
+use std::io::{self, BufReader, BufWriter, Read};
 use std::net::UdpSocket;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -79,6 +79,28 @@ impl Drop for TestDir {
 
 fn bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tyttyy"))
+}
+
+/// Child stdout whose reads fail with `TimedOut` instead of blocking forever, so that
+/// deadlines around `FrontClient::recv` can fire.
+struct TimeoutStdout {
+    inner: ChildStdout,
+    timeout: Duration,
+}
+
+impl Read for TimeoutStdout {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut pfd = libc::pollfd {
+            fd: self.inner.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        match unsafe { libc::poll(&mut pfd, 1, self.timeout.as_millis() as libc::c_int) } {
+            0 => Err(io::ErrorKind::TimedOut.into()),
+            n if n < 0 => Err(io::Error::last_os_error()),
+            _ => self.inner.read(buf),
+        }
+    }
 }
 
 struct ServeProc {
@@ -1519,6 +1541,10 @@ fn remote_serve_bridge_over_udp() {
 
     let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
+    let stdout = TimeoutStdout {
+        inner: stdout,
+        timeout: Duration::from_secs(10),
+    };
     let client = FrontClient::new(Box::new(stdout), Box::new(stdin));
 
     let hello = client
@@ -1593,27 +1619,37 @@ fn remote_serve_bridge_over_udp() {
             .unwrap(),
         ClientReply::Ok
     ));
-    assert!(matches!(
-        client
-            .call(ClientRequest::Kill {
-                session: spawned.id.clone(),
-                signal: libc::SIGKILL,
-            })
-            .unwrap(),
-        ClientReply::Ok
-    ));
+    // `Exited` can arrive before the reply to `Kill`, and `call` drops events that arrive
+    // while it waits, so accept the two in either order.
+    let kill_id = client
+        .send(ClientRequest::Kill {
+            session: spawned.id.clone(),
+            signal: libc::SIGKILL,
+        })
+        .unwrap();
+    let mut killed = false;
+    let mut exited = false;
     let exit_deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if let Ok(Some((_, ClientReply::Event(SessionEvent::Exited { session, .. })))) =
-            client.recv()
-            && session == spawned.id
-        {
-            break;
-        }
+    while !(killed && exited) {
         assert!(
             Instant::now() < exit_deadline,
-            "session did not report Exited"
+            "after Kill: got reply: {killed}, got Exited: {exited}"
         );
+        match client.recv() {
+            Ok(Some((id, reply))) if id == kill_id => {
+                assert!(matches!(reply, ClientReply::Ok), "kill failed: {reply:?}");
+                killed = true;
+            }
+            Ok(Some((_, ClientReply::Event(SessionEvent::Exited { session, .. }))))
+                if session == spawned.id =>
+            {
+                exited = true;
+            }
+            Ok(Some(_)) => {}
+            other => {
+                panic!("after Kill: got reply: {killed}, got Exited: {exited}, then {other:?}")
+            }
+        }
     }
     assert!(matches!(
         client
