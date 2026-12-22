@@ -1423,6 +1423,95 @@ fn remote_cli_verbs_over_udp() {
     assert!(kill.success());
 }
 
+/// Spawn a `cat` session and attach to it as a writer; returns the session id.
+fn spawn_and_attach_cat(client: &FrontClient) -> String {
+    let summary = match client
+        .call(ClientRequest::Spawn {
+            name: None,
+            command: vec!["/bin/cat".into()],
+            cwd: None,
+            env: Vec::new(),
+            size: PtySize::default(),
+            tags: Vec::new(),
+        })
+        .unwrap()
+    {
+        ClientReply::Spawned(s) => s,
+        other => panic!("unexpected spawn reply: {other:?}"),
+    };
+    let attached = client
+        .call(ClientRequest::Attach {
+            session: summary.id.clone(),
+            role: Role::Writer,
+            from_offset: 0,
+            force_writer: false,
+            want_snapshot: false,
+            client_key: "eof-test".into(),
+        })
+        .unwrap();
+    assert!(
+        matches!(attached, ClientReply::Attached { .. }),
+        "unexpected attach reply: {attached:?}"
+    );
+    summary.id
+}
+
+fn wait_for_clean_exit(child: &mut Child, timeout: Duration, after: &str) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            assert!(st.success(), "serve exited non-zero after {after}: {st}");
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("serve did not exit after {after}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The session must run on without the writer that the ended front had attached.
+fn assert_running_and_detached(state_dir: &Path, id: &str) {
+    let sock = tyttyy::paths::socket_path(state_dir, id);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let info = holder::query_holder_info(&sock).unwrap();
+        assert!(
+            matches!(info.state, SessionLifecycle::Running),
+            "session ended with the front: {info:?}"
+        );
+        if !info.has_writer {
+            return;
+        }
+        assert!(Instant::now() < deadline, "writer still attached: {info:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn serve_exits_on_stdio_eof_with_attached_session() {
+    let dir = TestDir::new("aeof");
+    let mut child = Command::new(bin_path())
+        .arg("serve")
+        .env("TYTTYY_STATE_DIR", &dir.path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let client = FrontClient::new(Box::new(stdout), Box::new(stdin));
+    let id = spawn_and_attach_cat(&client);
+
+    // Close stdin and stdout, as when the client quits or its transport is killed.
+    drop(client);
+    wait_for_clean_exit(&mut child, Duration::from_secs(3), "stdio EOF");
+    assert_running_and_detached(&dir.path, &id);
+}
+
 #[test]
 fn udp_survives_stdio_eof_and_exits_on_close() {
     let dir = TestDir::new("ueof");
@@ -1446,6 +1535,8 @@ fn udp_survives_stdio_eof_and_exits_on_close() {
             .unwrap(),
         ClientReply::Hello { .. }
     ));
+
+    let id = spawn_and_attach_cat(&client);
 
     let (port, key) = match client
         .call(ClientRequest::OpenUdp {
@@ -1490,15 +1581,8 @@ fn udp_survives_stdio_eof_and_exits_on_close() {
     sender
         .send_kind(server_addr, DatagramKind::Close, 0, b"bye")
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if let Some(st) = child.try_wait().unwrap() {
-            assert!(st.success(), "serve exited non-zero after Close: {st}");
-            break;
-        }
-        assert!(Instant::now() < deadline, "serve did not exit after Close");
-        thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_clean_exit(&mut child, Duration::from_secs(3), "Close");
+    assert_running_and_detached(&dir.path, &id);
 }
 
 #[test]

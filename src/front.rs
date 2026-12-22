@@ -89,6 +89,8 @@ pub fn run_serve(state_dir: PathBuf) -> io::Result<()> {
 
 struct HolderLink {
     session_id: String,
+    /// Extra handle to the socket, so `close` never waits for a blocked `writer`.
+    stream: UnixStream,
     writer: Mutex<BufWriter<UnixStream>>,
     next_req: AtomicU64,
     pending: Mutex<HashMap<u64, Sender<HolderReply>>>,
@@ -96,6 +98,13 @@ struct HolderLink {
 }
 
 impl HolderLink {
+    /// Shut the holder socket down, which ends the link's reader thread and detaches the
+    /// client in the holder. The session itself runs on.
+    fn close(&self) {
+        self.dead.store(true, Ordering::Relaxed);
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+
     fn send_no_wait(&self, req: HolderRequest) -> io::Result<()> {
         let (tag, body) = req.encode();
         let mut w = self.writer.lock();
@@ -248,6 +257,7 @@ impl FrontShared {
         let read_stream = stream.try_clone()?;
         let link = Arc::new(HolderLink {
             session_id: session_id.clone(),
+            stream: stream.try_clone()?,
             writer: Mutex::new(BufWriter::new(stream)),
             next_req: AtomicU64::new(10),
             pending: Mutex::new(HashMap::new()),
@@ -256,27 +266,27 @@ impl FrontShared {
 
         let dead_prev = {
             let mut map = self.holders.lock();
+            // Checked under the lock, so no link is added after `close_holders`.
+            if self.stop.load(Ordering::Relaxed) {
+                drop(map);
+                link.close();
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "front is shutting down",
+                ));
+            }
             if let Some(existing) = map.get(&session_id)
                 && !existing.dead.load(Ordering::Relaxed)
             {
                 let existing = existing.clone();
                 drop(map);
-                let _ = link
-                    .writer
-                    .lock()
-                    .get_ref()
-                    .shutdown(std::net::Shutdown::Both);
+                link.close();
                 return Ok(existing);
             }
             map.insert(session_id.clone(), link.clone())
         };
         if let Some(prev) = dead_prev {
-            prev.dead.store(true, Ordering::Relaxed);
-            let _ = prev
-                .writer
-                .lock()
-                .get_ref()
-                .shutdown(std::net::Shutdown::Both);
+            prev.close();
         }
 
         let shared = self.clone();
@@ -366,6 +376,14 @@ impl FrontShared {
         }
 
         Ok(link)
+    }
+
+    /// Close every holder link. Call with `stop` set, so that no new link follows.
+    fn close_holders(&self) {
+        let links: Vec<_> = self.holders.lock().drain().map(|(_, link)| link).collect();
+        for link in links {
+            link.close();
+        }
     }
 
     fn sync_holders_for_subscribe(self: &Arc<Self>, emit_created: bool) {
@@ -489,6 +507,9 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
     }
 
     shared.stop.store(true, Ordering::Relaxed);
+    // Each link's reader thread owns `shared`, and with it `out_tx`: while one still waits on
+    // its holder, the writer thread below never ends.
+    shared.close_holders();
     drop(shared);
     let _ = watcher_handle.join();
     let _ = writer_handle.join();
