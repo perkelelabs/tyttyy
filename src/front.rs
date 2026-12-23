@@ -489,6 +489,15 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
     }
 
     shared.stop.store(true, Ordering::Relaxed);
+    // The reader thread of each attached session holds a sender of the writer thread. Without
+    // this, a front whose client went away in the middle of a session would never end.
+    for link in shared.holders.lock().values() {
+        let _ = link
+            .writer
+            .lock()
+            .get_ref()
+            .shutdown(std::net::Shutdown::Both);
+    }
     drop(shared);
     let _ = watcher_handle.join();
     let _ = writer_handle.join();

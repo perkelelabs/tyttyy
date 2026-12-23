@@ -2123,3 +2123,58 @@ fn rapid_spawn_and_attach_with_subscribe_keeps_all_writers() {
     }
     srv.kill();
 }
+
+#[test]
+fn front_ends_when_its_client_goes_away_in_the_middle_of_a_session() {
+    let dir = TestDir::new("eof");
+    let run = |args: &[&str]| {
+        let out = Command::new(bin_path())
+            .args(args)
+            .env("TYTTYY_STATE_DIR", &dir.path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let id = run(&["spawn", "--", "cat"]);
+    let mut front = Command::new(bin_path())
+        .arg("serve")
+        .env("TYTTYY_STATE_DIR", &dir.path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = front.stdin.take().unwrap();
+    let mut stdout = BufReader::new(front.stdout.take().unwrap());
+    for (req_id, request) in [
+        ClientRequest::Hello {
+            major: PROTOCOL_MAJOR,
+            minor: PROTOCOL_MINOR,
+        },
+        ClientRequest::Attach {
+            session: id.clone(),
+            role: Role::Writer,
+            from_offset: 0,
+            force_writer: false,
+            want_snapshot: true,
+            client_key: "test".into(),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (tag, body) = request.encode();
+        write_frame(&mut stdin, tag, req_id as u64 + 1, &body).unwrap();
+        assert!(read_frame(&mut stdout).unwrap().is_some());
+    }
+    drop(stdin);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while front.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = front.kill();
+            panic!("the front still runs");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(run(&["list"]).contains("running"), "the session stays");
+}
