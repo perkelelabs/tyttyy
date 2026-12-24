@@ -374,7 +374,9 @@ pub fn spawn_detached_holder_with_fds(
         }
         #[cfg(target_os = "macos")]
         {
-            flags |= libc::POSIX_SPAWN_SETSID as libc::c_short;
+            // POSIX_SPAWN_SETSID of <spawn.h> (macOS 10.15+); the libc crate lacks it.
+            const POSIX_SPAWN_SETSID: libc::c_short = 0x0400;
+            flags |= POSIX_SPAWN_SETSID;
         }
         libc::posix_spawnattr_setflags(&mut attrs, flags);
 
@@ -536,11 +538,10 @@ fn spawn_child(
         _ => None,
     };
 
-    let mut attrs: MaybeUninit<libc::posix_spawnattr_t> = MaybeUninit::uninit();
-    let mut actions: MaybeUninit<libc::posix_spawn_file_actions_t> = MaybeUninit::uninit();
-
     #[cfg(target_os = "linux")]
     unsafe {
+        let mut attrs: MaybeUninit<libc::posix_spawnattr_t> = MaybeUninit::uninit();
+        let mut actions: MaybeUninit<libc::posix_spawn_file_actions_t> = MaybeUninit::uninit();
         let rc = libc::posix_spawnattr_init(attrs.as_mut_ptr());
         if rc != 0 {
             return Err(io::Error::from_raw_os_error(rc));
@@ -614,7 +615,6 @@ fn spawn_child(
     unsafe {
         // On macOS, a dedicated holder process has no AppKit/CoreFoundation threads before
         // spawning its child, so fork+setsid+TIOCSCTTY is safe and avoids an extra helper.
-        let _ = (attrs, actions);
         let pid = libc::fork();
         if pid < 0 {
             return Err(io::Error::last_os_error());
@@ -646,7 +646,12 @@ fn spawn_child(
             {
                 libc::_exit(126);
             }
-            libc::execvpe(prog_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+            // macOS has no execvpe: set the child's environment, then search PATH in it.
+            unsafe extern "C" {
+                static mut environ: *const *const libc::c_char;
+            }
+            environ = env_ptrs.as_ptr().cast();
+            libc::execvp(prog_c.as_ptr(), argv_ptrs.as_ptr().cast());
             libc::_exit(127);
         }
         Pid::from_raw(pid).ok_or_else(|| io::Error::other("invalid child pid"))

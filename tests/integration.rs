@@ -957,12 +957,7 @@ fn interactive_attach_over_real_pty() {
     let id = String::from_utf8_lossy(&id_out.stdout).trim().to_owned();
 
     // Open a real PTY pair for `tyttyy attach`.
-    let master = rustix::pty::openpt(
-        rustix::pty::OpenptFlags::RDWR
-            | rustix::pty::OpenptFlags::NOCTTY
-            | rustix::pty::OpenptFlags::CLOEXEC,
-    )
-    .unwrap();
+    let master = rustix::pty::openpt(master_flags()).unwrap();
     rustix::pty::grantpt(&master).unwrap();
     rustix::pty::unlockpt(&master).unwrap();
     let slave_path = rustix::pty::ptsname(&master, Vec::new()).unwrap();
@@ -1052,12 +1047,7 @@ fn interactive_attach_exits_when_child_exits() {
     assert!(id_out.status.success());
     let id = String::from_utf8_lossy(&id_out.stdout).trim().to_owned();
 
-    let master = rustix::pty::openpt(
-        rustix::pty::OpenptFlags::RDWR
-            | rustix::pty::OpenptFlags::NOCTTY
-            | rustix::pty::OpenptFlags::CLOEXEC,
-    )
-    .unwrap();
+    let master = rustix::pty::openpt(master_flags()).unwrap();
     rustix::pty::grantpt(&master).unwrap();
     rustix::pty::unlockpt(&master).unwrap();
     let slave_path = rustix::pty::ptsname(&master, Vec::new()).unwrap();
@@ -2177,4 +2167,12 @@ fn front_ends_when_its_client_goes_away_in_the_middle_of_a_session() {
         thread::sleep(Duration::from_millis(20));
     }
     assert!(run(&["list"]).contains("running"), "the session stays");
+}
+
+/// Flags of a test pty master; macOS has no O_CLOEXEC for posix_openpt.
+fn master_flags() -> rustix::pty::OpenptFlags {
+    let flags = rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY;
+    #[cfg(target_os = "linux")]
+    let flags = flags | rustix::pty::OpenptFlags::CLOEXEC;
+    flags
 }
