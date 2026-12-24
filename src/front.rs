@@ -18,11 +18,13 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use crate::crypto;
+use crate::documents;
 use crate::holder;
 use crate::paths;
 use crate::proto::{
-    ClientReply, ClientRequest, EVENT_ALL, HolderReply, HolderRequest, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, SessionEvent, SessionSummary, UNKNOWN_REQUEST, read_frame, write_frame,
+    ClientReply, ClientRequest, EVENT_ALL, EVENT_DOCUMENT_CHANGED, HolderReply, HolderRequest,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, SessionEvent, SessionSummary, UNKNOWN_REQUEST, read_frame,
+    write_frame,
 };
 use crate::udp::{
     self, DIR_CLIENT_TO_SERVER, DIR_SERVER_TO_CLIENT, DatagramKind, Reassembler, ReplayWindow,
@@ -157,6 +159,8 @@ struct FrontShared {
     holders: Mutex<HashMap<String, Arc<HolderLink>>>,
     subscribed_mask: AtomicU64,
     known_sessions: Mutex<HashSet<String>>,
+    /// The version of each document that the client knows of, for `DocumentChanged`.
+    known_documents: Mutex<HashMap<String, u64>>,
     udp: Mutex<Option<Arc<UdpState>>>,
     stop: AtomicBool,
 }
@@ -422,6 +426,32 @@ impl FrontShared {
             .lock()
             .retain(|id| live_ids.contains(id));
     }
+
+    /// Look for documents that changed, and tell the client when `emit`.
+    fn sync_documents(&self, emit: bool) {
+        let mask = self.subscribed_mask.load(Ordering::Relaxed) as u32;
+        if mask & EVENT_DOCUMENT_CHANGED == 0 {
+            return;
+        }
+        for name in documents::names(&self.state_dir) {
+            let Ok(document) = documents::read(&self.state_dir, &name) else {
+                continue;
+            };
+            let version = document.version;
+            let known = self.known_documents.lock().insert(name.clone(), version);
+            if emit && known != Some(version) {
+                let data = document.data;
+                self.send_client(
+                    0,
+                    ClientReply::DocumentChanged {
+                        name,
+                        version,
+                        data,
+                    },
+                );
+            }
+        }
+    }
 }
 
 /// Serve the client protocol over any bidirectional stream pair.
@@ -431,6 +461,7 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
     writer: W,
 ) -> io::Result<()> {
     let _ = paths::ensure_state_dirs(&state_dir);
+    let _ = paths::ensure_private_dir(&documents::dir(&state_dir));
     let (out_tx, out_rx) = mpsc::channel::<(u64, ClientReply)>();
 
     let writer_handle = thread::spawn(move || {
@@ -449,6 +480,7 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
         holders: Mutex::new(HashMap::new()),
         subscribed_mask: AtomicU64::new(0),
         known_sessions: Mutex::new(HashSet::new()),
+        known_documents: Mutex::default(),
         udp: Mutex::new(None),
         stop: AtomicBool::new(false),
     });
@@ -706,6 +738,7 @@ fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequ
             shared
                 .subscribed_mask
                 .store(u64::from(masked), Ordering::Relaxed);
+            shared.sync_documents(false);
             if masked != 0 {
                 shared.sync_holders_for_subscribe(false);
             } else {
@@ -807,6 +840,29 @@ fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequ
             },
             Err(msg) => shared.send_client(req_id, ClientReply::Failed(msg)),
         },
+        ClientRequest::GetDocument { name } => {
+            let reply = match documents::read(&shared.state_dir, &name) {
+                Ok(document) => ClientReply::Document {
+                    name,
+                    version: document.version,
+                    data: document.data,
+                },
+                Err(err) => ClientReply::Failed(err.to_string()),
+            };
+            shared.send_client(req_id, reply);
+        }
+        ClientRequest::PutDocument { name, base, data } => {
+            let reply = match documents::replace(&shared.state_dir, &name, base, &data) {
+                Ok(Ok(_)) => ClientReply::Ok,
+                Ok(Err(now)) => ClientReply::Document {
+                    name,
+                    version: now.version,
+                    data: now.data,
+                },
+                Err(err) => ClientReply::Failed(err.to_string()),
+            };
+            shared.send_client(req_id, reply);
+        }
     }
 }
 
@@ -906,12 +962,19 @@ fn watch_sessions_dir(shared: Arc<FrontShared>) {
             thread::sleep(Duration::from_millis(200));
             if shared.subscribed_mask.load(Ordering::Relaxed) != 0 {
                 shared.sync_holders_for_subscribe(true);
+                shared.sync_documents(true);
             }
         }
         return;
     }
     let mask = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE;
     let _wd = unsafe { libc::inotify_add_watch(fd, dir_c.as_ptr(), mask) };
+    let documents = documents::dir(&shared.state_dir);
+    if let Ok(documents) = std::ffi::CString::new(documents.as_os_str().as_encoded_bytes()) {
+        unsafe { libc::inotify_add_watch(fd, documents.as_ptr(), libc::IN_MOVED_TO) };
+    }
+    // A change before the watch.
+    shared.sync_documents(true);
     let mut buf = [0u8; 4096];
     while !shared.stop.load(Ordering::Relaxed) {
         let mut pfd = libc::pollfd {
@@ -924,6 +987,7 @@ fn watch_sessions_dir(shared: Arc<FrontShared>) {
             while unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
             if shared.subscribed_mask.load(Ordering::Relaxed) != 0 {
                 shared.sync_holders_for_subscribe(true);
+                shared.sync_documents(true);
             }
         }
     }
@@ -938,6 +1002,7 @@ fn watch_sessions_dir(shared: Arc<FrontShared>) {
         thread::sleep(Duration::from_millis(200));
         if shared.subscribed_mask.load(Ordering::Relaxed) != 0 {
             shared.sync_holders_for_subscribe(true);
+            shared.sync_documents(true);
         }
     }
 }

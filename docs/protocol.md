@@ -15,7 +15,7 @@ Maximum frame payload is `64 MiB`.
 ## Versioning and forward compatibility
 
 - Connections start with `Hello { major: u16, minor: u16 }`.
-- Current version: `major = 1`, `minor = 2`.
+- Current version: `major = 1`, `minor = 3`.
 - Mismatched major version is rejected with `Failed`.
 - Within a major version:
   - Unknown request tags return `Failed("unknown request")`.
@@ -29,6 +29,7 @@ Maximum frame payload is `64 MiB`.
 | `1.0` | Base holder/client protocol, OSC 7501 status reports, UDP transport |
 | `1.1` | Live session migration: holder `HandOff` (tag 13) / `HandedOff` (tag 7, `SCM_RIGHTS`) and `adopt`/`handoff` handshake |
 | `1.2` | `ProcessInfo` (holder tags 14/8, client tags 15/9) and trailing `child_pid: u32` on `Attached` |
+| `1.3` | Documents: `GetDocument` / `PutDocument` (client tags 16/17), `Document` (10) and `DocumentChanged` (104) |
 
 ## Holder protocol (Unix socket, one session)
 
@@ -84,13 +85,15 @@ Requests (client -> front):
 | 6 | `Input` | `session: str, seq: u64, data: bytes` |
 | 7 | `Resize` | `session: str, seq: u64, size: PtySize` |
 | 8 | `Ack` | `session: str, offset: u64` |
-| 9 | `Subscribe` | `events: u32` (bitmask: 1 Created, 2 Exited, 4 StatusChanged, 8 AttachedChanged) |
+| 9 | `Subscribe` | `events: u32` (bitmask: 1 Created, 2 Exited, 4 StatusChanged, 8 AttachedChanged, 16 DocumentChanged) |
 | 10 | `Report` | `session: str, report: StatusReport` |
 | 11 | `History` | `session: str, vt: bool` |
 | 12 | `Kill` | `session: str, signal: i32` |
 | 13 | `Forget` | `session: str` |
 | 14 | `OpenUdp` | `bind_ip: Option<str>` |
 | 15 | `ProcessInfo` | `session: str` |
+| 16 | `GetDocument` | `name: str` |
+| 17 | `PutDocument` | `name: str, base: u64, data: bytes` (`Ok`: the version is `base + 1` now; `Document`: another client wrote this version, and nothing changed) |
 
 Replies and unsolicited messages (front -> client):
 
@@ -105,12 +108,22 @@ Replies and unsolicited messages (front -> client):
 | 7 | `History` | no | `session: str, data: bytes` |
 | 8 | `UdpReady` | no | `port: u16, key: [u8; 32]` |
 | 9 | `ProcessInfo` | no | `session: str, child_pid: u32, foreground_pid: u32, foreground_name: Option<str>, foreground_names: Vec<str>, cwd: Option<str>` |
+| 10 | `Document` | no | `name: str, version: u64, data: bytes` (version 0: no such document) |
 | 100 | `Output` | yes | `session: str, offset: u64, input_ack: u64, echo_enabled: bool, data: bytes` |
 | 101 | `EchoAck` | yes | `session: str, input_ack: u64, echo_enabled: bool` |
 | 102 | `Resync` | yes | `session: str, offset: u64, snapshot: bytes, echo_enabled: bool, size: PtySize` |
 | 103 | `Event` | yes | `event: SessionEvent` |
+| 104 | `DocumentChanged` | yes | `name: str, version: u64, data: bytes` |
 
 `SessionSummary` never contains `env`.
+
+### Documents
+
+What the clients of a machine share and tyttyy does not understand, such as the order and the
+names of its sessions in pytty. A document is a file in `<state_dir>/documents` with its version
+in the first line (ADR 0005). A client reads it, and gets each change as `DocumentChanged` when it
+subscribed to that event, also its own changes. `version` can start again from 1 when somebody
+removed the file: compare it with `!=`, not with `>`.
 
 ## UDP transport (Phase 6)
 

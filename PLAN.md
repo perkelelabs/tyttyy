@@ -38,9 +38,9 @@ These are settled. Each one that is hard to reverse needs an ADR (see "ADRs to w
    and the engine versions of holder and client may differ.
 8. **Multi attach.** Multi-write by default: any number of writers may attach from the
    same or other machines simultaneously, with optional read-only viewers.
-9. **Layout belongs to the client.** tyttyy knows sessions only. Spaces, tabs, panes and
-   their order are state of each client and are not shared. Each client chooses the
-   sessions that it attaches to.
+9. **Layout belongs to the machine, its meaning to the clients.** tyttyy knows sessions
+   only. The clients of a machine share documents that tyttyy keeps for them (ADR 0005):
+   pytty stores its spaces and tabs there. What a client shows now is its own state.
 10. **No upgrade in place.** A new binary applies to new holders. Old holders run their
     old code until their program ends. The front must speak to older holders.
 11. **Status comes from reports.** The holder keeps the last OSC 7501 report of its

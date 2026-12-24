@@ -2178,3 +2178,44 @@ fn front_ends_when_its_client_goes_away_in_the_middle_of_a_session() {
     }
     assert!(run(&["list"]).contains("running"), "the session stays");
 }
+
+#[test]
+fn clients_share_documents_and_hear_of_changes() {
+    let dir = TestDir::new("docs");
+    let one = ServeProc::start(&dir.path, &[]);
+    let other = ServeProc::start(&dir.path, &[]);
+    let put = |srv: &ServeProc, base: u64, data: &[u8]| {
+        let request = ClientRequest::PutDocument {
+            name: "spaces".into(),
+            base,
+            data: data.to_vec(),
+        };
+        srv.client.call(request).unwrap()
+    };
+    let get = ClientRequest::GetDocument {
+        name: "spaces".into(),
+    };
+    let document = |version: u64, data: &[u8]| ClientReply::Document {
+        name: "spaces".into(),
+        version,
+        data: data.to_vec(),
+    };
+    assert_eq!(one.client.call(get.clone()).unwrap(), document(0, b""));
+    assert_eq!(put(&one, 0, b"first"), ClientReply::Ok);
+    let subscribe = ClientRequest::Subscribe { events: EVENT_ALL };
+    assert_eq!(other.client.call(subscribe).unwrap(), ClientReply::Ok);
+    assert_eq!(other.client.call(get).unwrap(), document(1, b"first"));
+
+    assert_eq!(put(&one, 1, b"second"), ClientReply::Ok);
+    // The change comes without a request.
+    let changed = other.client.recv().unwrap().unwrap();
+    let expected = ClientReply::DocumentChanged {
+        name: "spaces".into(),
+        version: 2,
+        data: b"second".to_vec(),
+    };
+    assert_eq!(changed, (0, expected));
+    // The other client has read version 1 only.
+    assert_eq!(put(&other, 1, b"lost"), document(2, b"second"));
+    assert_eq!(put(&other, 2, b"third"), ClientReply::Ok);
+}

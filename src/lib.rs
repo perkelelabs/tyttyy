@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod crypto;
+pub mod documents;
 pub mod front;
 pub mod holder;
 pub mod osc;

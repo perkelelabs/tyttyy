@@ -23,7 +23,7 @@ use rustix::net::{
 use crate::osc::{BlockedKind, ProgramState, ProgramStatusReport};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 2;
+pub const PROTOCOL_MINOR: u16 = 3;
 
 /// Maximum payload size of one frame (64 MiB).
 pub const MAX_FRAME: usize = 64 << 20;
@@ -35,8 +35,12 @@ pub const EVENT_CREATED: u32 = 1 << 0;
 pub const EVENT_EXITED: u32 = 1 << 1;
 pub const EVENT_STATUS_CHANGED: u32 = 1 << 2;
 pub const EVENT_ATTACHED_CHANGED: u32 = 1 << 3;
-pub const EVENT_ALL: u32 =
-    EVENT_CREATED | EVENT_EXITED | EVENT_STATUS_CHANGED | EVENT_ATTACHED_CHANGED;
+pub const EVENT_DOCUMENT_CHANGED: u32 = 1 << 4;
+pub const EVENT_ALL: u32 = EVENT_CREATED
+    | EVENT_EXITED
+    | EVENT_STATUS_CHANGED
+    | EVENT_ATTACHED_CHANGED
+    | EVENT_DOCUMENT_CHANGED;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PtySize {
@@ -1272,6 +1276,17 @@ pub enum ClientRequest {
     ProcessInfo {
         session: String,
     },
+    /// The document of the machine with this name ([`crate::documents`]).
+    GetDocument {
+        name: String,
+    },
+    /// Replace the version `base` of a document. The reply is `Ok` (the version is `base + 1`
+    /// now), or the `Document` that another client wrote in the meantime.
+    PutDocument {
+        name: String,
+        base: u64,
+        data: Vec<u8>,
+    },
 }
 
 impl ClientRequest {
@@ -1368,6 +1383,16 @@ impl ClientRequest {
                 e.str(session);
                 15
             }
+            Self::GetDocument { name } => {
+                e.str(name);
+                16
+            }
+            Self::PutDocument { name, base, data } => {
+                e.str(name);
+                e.u64(*base);
+                e.bytes(data);
+                17
+            }
         };
         (tag, e.finish())
     }
@@ -1434,6 +1459,12 @@ impl ClientRequest {
                 bind_ip: d.opt_str()?,
             },
             15 => Self::ProcessInfo { session: d.str()? },
+            16 => Self::GetDocument { name: d.str()? },
+            17 => Self::PutDocument {
+                name: d.str()?,
+                base: d.u64()?,
+                data: d.bytes()?,
+            },
             _ => return Ok(None),
         };
         Ok(Some(req))
@@ -1477,6 +1508,12 @@ pub enum ClientReply {
         foreground_names: Vec<String>,
         cwd: Option<String>,
     },
+    /// Version 0: there is no document with the name.
+    Document {
+        name: String,
+        version: u64,
+        data: Vec<u8>,
+    },
     Output {
         session: String,
         offset: u64,
@@ -1497,6 +1534,12 @@ pub enum ClientReply {
         size: PtySize,
     },
     Event(SessionEvent),
+    /// A client of the machine replaced a document, also this one.
+    DocumentChanged {
+        name: String,
+        version: u64,
+        data: Vec<u8>,
+    },
 }
 
 impl ClientReply {
@@ -1572,6 +1615,16 @@ impl ClientReply {
                 e.opt_str(cwd);
                 9
             }
+            Self::Document {
+                name,
+                version,
+                data,
+            } => {
+                e.str(name);
+                e.u64(*version);
+                e.bytes(data);
+                10
+            }
             Self::Output {
                 session,
                 offset,
@@ -1613,6 +1666,16 @@ impl ClientReply {
             Self::Event(event) => {
                 e.event(event);
                 103
+            }
+            Self::DocumentChanged {
+                name,
+                version,
+                data,
+            } => {
+                e.str(name);
+                e.u64(*version);
+                e.bytes(data);
+                104
             }
         };
         (tag, e.finish())
@@ -1667,6 +1730,11 @@ impl ClientReply {
                 foreground_names: d.str_vec()?,
                 cwd: d.opt_str()?,
             },
+            10 => Self::Document {
+                name: d.str()?,
+                version: d.u64()?,
+                data: d.bytes()?,
+            },
             100 => Self::Output {
                 session: d.str()?,
                 offset: d.u64()?,
@@ -1687,6 +1755,11 @@ impl ClientReply {
                 size: d.size()?,
             },
             103 => Self::Event(d.event()?),
+            104 => Self::DocumentChanged {
+                name: d.str()?,
+                version: d.u64()?,
+                data: d.bytes()?,
+            },
             _ => return Ok(None),
         };
         Ok(Some(reply))
