@@ -23,6 +23,13 @@ run_container() {
         -w /src "$img" "$@"
 }
 
+# The build image is that of pytty (Rust and the Zig version that libghostty-vt needs).
+ensure_image() {
+    if ! podman image exists "$IMAGE"; then
+        podman build -t "$IMAGE" -f docker/linux.Dockerfile https://github.com/perkelelabs/pytty.git
+    fi
+}
+
 ensure_musl_image() {
     if ! podman image exists "$MUSL_IMAGE"; then
         podman build -f "$ROOT/docker/musl.Dockerfile" -t "$MUSL_IMAGE" "$ROOT/docker"
@@ -31,6 +38,7 @@ ensure_musl_image() {
 
 cmd="${1:-build}"
 shift || true
+ensure_image
 
 case "$cmd" in
     build)
