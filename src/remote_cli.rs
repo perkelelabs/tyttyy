@@ -452,19 +452,19 @@ impl RemoteFront {
             let _ = udp_client.send_kind(DatagramKind::Close, 0, b"bye");
         }
         drop(self.stdin.lock().take());
-        if let Some(handle) = self.rx_thread.lock().take() {
-            let _ = handle.join();
-        }
         if let Some(mut child) = self.child.lock().take() {
-            let deadline = Instant::now() + Duration::from_millis(250);
-            while Instant::now() < deadline {
-                if child.try_wait().ok().flatten().is_some() {
-                    return;
-                }
+            // Over stdio it still sends what is on the way. A server before 1.3 can run on
+            // although its input ended: do not wait for ever.
+            let limit = if self.udp.is_some() { 250 } else { 3000 };
+            let deadline = Instant::now() + Duration::from_millis(limit);
+            while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(15));
             }
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(handle) = self.rx_thread.lock().take() {
+            let _ = handle.join();
         }
     }
 }
