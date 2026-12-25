@@ -30,6 +30,17 @@ pub fn state_dir() -> io::Result<PathBuf> {
     Ok(PathBuf::from(home).join(".local/state/tyttyy"))
 }
 
+/// The devices that get in through `tyttyy listen` and `pytty`.
+pub fn devices_file() -> Option<PathBuf> {
+    let set = |key: &str| {
+        env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let config = set("XDG_CONFIG_HOME").or_else(|| Some(set("HOME")?.join(".config")))?;
+    Some(config.join("tyttyy/devices"))
+}
+
 /// This program, to start it again. A front or a listener can run for months while an update
 /// replaces the file: then it is the new one at the same place.
 pub fn own_exe() -> io::Result<PathBuf> {

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use crate::devices::Device;
 use crate::json::Json;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -92,8 +93,8 @@ impl Tailscale {
         }
     }
 
-    /// The login of the user of the device with this address. `Ok(None)`: it has tags.
-    pub fn login_of(&self, address: SocketAddr) -> io::Result<Option<String>> {
+    /// The device with this address.
+    pub fn who_is(&self, address: SocketAddr) -> io::Result<Device> {
         let address = address.to_string();
         // The brackets of an IPv6 address.
         let query = address.replace('[', "%5B").replace(']', "%5D");
@@ -102,16 +103,17 @@ impl Tailscale {
             &["whois", "--json", &address],
         )?;
         let node = whois.get("Node");
-        if has_tags(node.ok_or_else(|| io::Error::other("no node in the answer"))?) {
-            return Ok(None);
-        }
+        let node = node.ok_or_else(|| io::Error::other("no node in the answer"))?;
+        let text = |key: &str| node.get(key).and_then(Json::text).unwrap_or("").to_owned();
         let login = whois.get("UserProfile").and_then(|u| u.get("LoginName"));
-        match login.and_then(Json::text) {
-            Some(login) if !login.is_empty() && login != "tagged-devices" => {
-                Ok(Some(login.to_owned()))
-            }
-            _ => Ok(None),
-        }
+        let login = login
+            .and_then(Json::text)
+            .filter(|login| !has_tags(node) && !login.is_empty() && *login != "tagged-devices");
+        Ok(Device {
+            name: text("Name"),
+            id: text("StableID"),
+            login: login.map(str::to_owned),
+        })
     }
 }
 

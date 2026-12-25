@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::devices::Devices;
 use crate::paths;
 use crate::tailscale::Tailscale;
 
@@ -30,6 +31,9 @@ pub struct Config {
     pub port: u16,
     /// `None`: the user of this device.
     pub owner: Option<String>,
+    /// The devices of the owner that get in: names or ids, and a file with more of them.
+    pub devices: Vec<String>,
+    pub devices_file: Option<PathBuf>,
     /// The socket of `tailscaled`; `None`: at its usual place.
     pub tailscaled: Option<PathBuf>,
     /// `false`: whoever connects gets in, and there is no header.
@@ -38,6 +42,7 @@ pub struct Config {
 
 struct Guard {
     owner: String,
+    devices: Devices,
     tailscale: Tailscale,
 }
 
@@ -49,6 +54,11 @@ pub fn run(config: Config) -> io::Result<()> {
             "another address than 127.0.0.1 needs --no-identity-check",
         ));
     }
+    if !config.check_identity && (!config.devices.is_empty() || config.devices_file.is_some()) {
+        return Err(io::Error::other(
+            "--no-identity-check cannot tell which device it is: leave out the devices",
+        ));
+    }
     let listener = TcpListener::bind((config.address, config.port))?;
     let guard = match config.check_identity {
         true => {
@@ -57,7 +67,14 @@ pub fn run(config: Config) -> io::Result<()> {
                 Some(owner) => owner,
                 None => wait_for_owner(&tailscale)?,
             };
-            Some(Arc::new(Guard { owner, tailscale }))
+            let usual = paths::devices_file();
+            let devices = Devices::new(config.devices, config.devices_file, usual);
+            eprintln!("tyttyy: who gets in, of {owner}: {}", devices.describe());
+            Some(Arc::new(Guard {
+                owner,
+                devices,
+                tailscale,
+            }))
         }
         false => {
             eprintln!("tyttyy: whoever connects gets in (--no-identity-check)");
@@ -147,11 +164,17 @@ impl Guard {
         #[cfg(target_os = "linux")]
         self.check_sender(stream)?;
         let address = read_header(&mut Deadline(stream, Instant::now() + HEADER_WAIT))?;
-        match self.tailscale.login_of(address)? {
-            Some(login) if login.eq_ignore_ascii_case(&self.owner) => Ok(()),
-            Some(_) => Err(io::Error::other(format!("{address} is of another user"))),
-            None => Err(io::Error::other(format!("{address} has no user"))),
-        }
+        let device = self.tailscale.who_is(address)?;
+        let checked = match &device.login {
+            Some(login) if login.eq_ignore_ascii_case(&self.owner) => self.devices.check(&device),
+            Some(_) => Err(io::Error::other("it is of another user")),
+            None => Err(io::Error::other("it has no user")),
+        };
+        // The user can copy the name or the id to the list.
+        checked.map_err(|why| {
+            let name = device.name.trim_end_matches('.');
+            io::Error::other(format!("{name} (id {}, {address}): {why}", device.id))
+        })
     }
 
     /// Another user of this machine can connect too and write any header. So the connection must

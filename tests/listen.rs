@@ -9,6 +9,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -59,7 +60,7 @@ fn copy(from: impl AsRef<OsStr>, to: impl AsRef<OsStr>) {
     assert!(status.success());
 }
 
-/// Answers like the LocalAPI: 100.64.0.1 is the owner, .2 another user, .3 a device with tags.
+/// Answers like the LocalAPI: 100.64.0.1 and .5 are of the owner, .2 of another user, .3 has tags.
 fn fake_tailscaled(dir: &Path, own_tags: &str) -> PathBuf {
     let path = dir.join("tailscaled.sock");
     let listener = UnixListener::bind(&path).unwrap();
@@ -72,16 +73,19 @@ fn fake_tailscaled(dir: &Path, own_tags: &str) -> PathBuf {
             reader.read_line(&mut line).unwrap();
             let mut rest = String::new();
             while reader.read_line(&mut rest).unwrap() > 2 {}
+            let last = line.split("addr=100.64.0.").nth(1);
+            let last = last.and_then(|rest| rest.split(':').next()).unwrap_or("");
+            // The host name is what the device says itself.
             let user = |login: &str, tags: &str| {
                 format!(
-                    r#"{{"Node":{{"ID":1,"Tags":{tags}}},"UserProfile":{{"ID":2,"LoginName":"{login}"}},"CapMap":null}}"#
+                    r#"{{"Node":{{"ID":1,"StableID":"n{last}CNTRL","Name":"box{last}.tail1.ts.net.","Hostinfo":{{"Hostname":"phone"}},"Tags":{tags}}},"UserProfile":{{"ID":2,"LoginName":"{login}"}},"CapMap":null}}"#
                 )
             };
             let body = if line.contains("/status?") {
                 format!(
                     r#"{{"Self":{{"UserID":42,"Tags":{own_tags}}},"User":{{"42":{{"ID":42,"LoginName":"{OWNER}"}}}}}}"#
                 )
-            } else if line.contains("addr=100.64.0.1:") {
+            } else if ["1", "5"].contains(&last) {
                 user(OWNER, "null")
             } else if line.contains("addr=100.64.0.2:") {
                 user("you@example.com", "null")
@@ -100,6 +104,7 @@ fn fake_tailscaled(dir: &Path, own_tags: &str) -> PathBuf {
 struct Listener {
     child: Child,
     port: u16,
+    log: Arc<Mutex<String>>,
 }
 
 impl Drop for Listener {
@@ -115,22 +120,30 @@ impl Listener {
             .args(["listen", "--port", "0"])
             .args(args)
             .env("TYTTYY_STATE_DIR", dir)
+            .env("XDG_CONFIG_HOME", dir)
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let mut errors = BufReader::new(child.stderr.take().unwrap());
         let mut port = None;
+        let log = Arc::new(Mutex::new(String::new()));
         let mut line = String::new();
         while port.is_none() && errors.read_line(&mut line).unwrap() > 0 {
+            log.lock().unwrap().push_str(&line);
             if let Some((_, address)) = line.trim().split_once("listening on ") {
                 port = Some(address.parse::<SocketAddr>().unwrap().port());
             }
             line.clear();
         }
         // Keeps the pipe open for the rest.
-        thread::spawn(move || std::io::copy(&mut errors, &mut std::io::sink()));
+        let all = log.clone();
+        thread::spawn(move || {
+            for line in errors.lines().map_while(Result::ok) {
+                all.lock().unwrap().push_str(&line);
+            }
+        });
         let port = port.expect("the listener did not start");
-        Self { child, port }
+        Self { child, port, log }
     }
 
     /// Without the check of the identity.
@@ -144,6 +157,24 @@ impl Listener {
             .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
         stream
+    }
+
+    /// A connection of the device 100.64.0.`last`.
+    fn device(&self, last: u8) -> TcpStream {
+        let mut stream = self.connect();
+        stream.write_all(&proxy_header([100, 64, 0, last])).unwrap();
+        stream
+    }
+
+    fn logs(&self, text: &str) -> bool {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !self.log.lock().unwrap().contains(text) {
+            if Instant::now() > until {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        true
     }
 
     fn client(&self) -> Client {
@@ -314,6 +345,47 @@ fn only_the_devices_of_the_owner_get_in() {
     let session = client.spawn("cat");
     assert!(matches!(client.call(ClientRequest::Sessions),
         ClientReply::Sessions(list) if list.len() == 1 && list[0].id == session));
+}
+
+#[test]
+fn a_list_lets_in_only_its_devices() {
+    let dir = Dir::new();
+    let socket = fake_tailscaled(&dir.0, "null");
+    let args = ["--tailscaled", socket.to_str().unwrap()];
+    // The file at its usual place counts without an option and without a restart.
+    let listener = Listener::start(Path::new(NEW), &dir.0, &args);
+    assert!(listener.logs("ALL devices"));
+    Client::new(listener.device(5));
+    let file = dir.0.join("tyttyy/devices");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    // Neither the name that the device says itself nor a device of another user.
+    std::fs::write(&file, "phone\nbox1 # mine\nbox2\nbox3\n").unwrap();
+    Client::new(listener.device(1));
+    for last in [2, 3, 5] {
+        assert!(is_refused(listener.device(last)), "100.64.0.{last}");
+    }
+    assert!(listener.logs("box5.tail1.ts.net (id n5CNTRL"));
+    std::fs::write(&file, "box1\nn5CNTRL\n").unwrap();
+    Client::new(listener.device(5));
+    std::fs::remove_file(&file).unwrap();
+    assert!(is_refused(listener.device(1)), "the list went away");
+    drop(listener);
+
+    let other = dir.0.join("other");
+    std::fs::write(&other, "box1\n").unwrap();
+    let mut args = args.to_vec();
+    args.extend(["--device", "n5CNTRL", "--devices", other.to_str().unwrap()]);
+    let listener = Listener::start(Path::new(NEW), &dir.0, &args);
+    Client::new(listener.device(1));
+    Client::new(listener.device(5));
+    std::fs::write(&other, "").unwrap();
+    assert!(is_refused(listener.device(1)));
+    Client::new(listener.device(5));
+    let output = Command::new(NEW)
+        .args(["listen", "--no-identity-check", "--device", "box1"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
 }
 
 #[test]

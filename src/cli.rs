@@ -217,7 +217,7 @@ Examples:
 Commands:
   spawn [--name NAME] [--cwd DIR] [--tag K=V]... [--rows N] [--cols N] [--attach|-a] [-- CMD [ARGS...]]
   serve
-  listen [--port 9092] [--owner LOGIN] [--tailscaled SOCKET]
+  listen [--port 9092] [--owner LOGIN] [--device NAME|ID]... [--devices FILE] [--tailscaled SOCKET]
   list [--json]
   attach <id-or-name> [--viewer|--readonly] [--detach-keys ctrl-p,ctrl-q|ctrl-]|none]
   kill [--signal SIG] [--forget] <id-or-name>
@@ -377,6 +377,8 @@ fn cmd_listen(host: Option<&str>, args: Vec<String>) -> Result<(), String> {
         address: Ipv4Addr::LOCALHOST.into(),
         port: listen::DEFAULT_PORT,
         owner: None,
+        devices: Vec::new(),
+        devices_file: None,
         tailscaled: None,
         check_identity: true,
     };
@@ -386,6 +388,8 @@ fn cmd_listen(host: Option<&str>, args: Vec<String>) -> Result<(), String> {
         match flag.as_str() {
             "--port" => config.port = value()?.parse().map_err(|_| "invalid --port")?,
             "--owner" => config.owner = Some(value()?).filter(|owner| !owner.is_empty()),
+            "--device" => config.devices.push(value()?),
+            "--devices" => config.devices_file = Some(value()?.into()),
             "--tailscaled" => config.tailscaled = Some(value()?.into()),
             "--address" => config.address = value()?.parse().map_err(|_| "invalid --address")?,
             "--no-identity-check" => config.check_identity = false,
