@@ -1423,6 +1423,50 @@ fn remote_cli_verbs_over_udp() {
     assert!(kill.success());
 }
 
+/// The transport does not answer, as an ssh to a machine that sleeps.
+#[test]
+fn a_bridge_that_is_terminated_ends_its_transport() {
+    let dir = TestDir::new("bterm");
+    let pid_file = dir.path.join("pid");
+    let script = dir.path.join("transport");
+    std::fs::write(
+        &script,
+        format!(
+            "echo $$ > {}.new\nmv {0}.new {0}\nexec sleep 60\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    let mut bridge = Command::new(bin_path())
+        .env("TYTTYY_STATE_DIR", &dir.path)
+        .env("TYTTYY_TRANSPORT", format!("/bin/sh {}", script.display()))
+        .args(["far", "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let transport: i32 = loop {
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            break pid.trim().parse().unwrap();
+        }
+        assert!(Instant::now() < deadline, "the transport did not start");
+        thread::sleep(Duration::from_millis(5));
+    };
+    unsafe { libc::kill(bridge.id().cast_signed(), libc::SIGTERM) };
+    let status = bridge.wait().unwrap();
+    assert!(!status.success());
+    // Nobody may reap it here, so a zombie counts as ended.
+    let runs = || {
+        std::fs::read_to_string(format!("/proc/{transport}/stat"))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+    };
+    while runs() {
+        assert!(Instant::now() < deadline, "the transport stays");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn udp_survives_stdio_eof_and_exits_on_close() {
     let dir = TestDir::new("ueof");

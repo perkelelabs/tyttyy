@@ -10,7 +10,7 @@ use std::io::{self, BufReader, BufWriter};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,6 +31,23 @@ const UDP_PROBE_RETRY: Duration = Duration::from_millis(200);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRANSMIT_INTERVAL: Duration = Duration::from_millis(200);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The transport command of the bridge, 0 without one ([`end_transport`]).
+static BRIDGE_TRANSPORT: AtomicI32 = AtomicI32::new(0);
+
+/// A signal ends the bridge: end its transport too. An ssh that still connects does not see
+/// that its input ended, and would stay for minutes.
+extern "C" fn end_transport(signal: libc::c_int) {
+    // Only calls that are safe in a signal handler.
+    let pid = BRIDGE_TRANSPORT.load(Ordering::Relaxed);
+    unsafe {
+        if pid > 0 {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
 
 struct UdpClient {
     server_addr: SocketAddr,
@@ -172,6 +189,7 @@ impl RemoteFront {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to launch transport for '{host}': {e}"))?;
+        BRIDGE_TRANSPORT.store(child.id().cast_signed(), Ordering::Relaxed);
         let stdin = child.stdin.take().ok_or("missing transport stdin")?;
         let stdout = child.stdout.take().ok_or("missing transport stdout")?;
 
@@ -465,6 +483,7 @@ impl RemoteFront {
                 thread::sleep(Duration::from_millis(15));
             }
             let _ = child.kill();
+            BRIDGE_TRANSPORT.store(0, Ordering::Relaxed);
             let _ = child.wait();
         }
         if let Some(handle) = self.rx_thread.lock().take() {
@@ -765,6 +784,11 @@ fn stdio_rx_loop(
 /// Run a local stdio Client Protocol v1 bridge backed by a remote `tyttyy serve`
 /// over encrypted UDP (with transparent SSH stdio fallback).
 pub fn run_bridge_stdio(host: &str, allow_udp: bool, verbose: bool) -> Result<(), String> {
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        unsafe {
+            libc::signal(signal, end_transport as *const () as libc::sighandler_t);
+        }
+    }
     let (remote, bridge_rx) = RemoteFront::connect_bridge(host, allow_udp, verbose)?;
     let remote = Arc::new(remote);
     let stop = Arc::new(AtomicBool::new(false));
