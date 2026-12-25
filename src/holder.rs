@@ -182,8 +182,7 @@ struct HolderShared {
     master: OwnedFd,
     child_pid: rustix::process::Pid,
     adopted: bool,
-    handed_off: AtomicBool,
-    reader_pause: Mutex<(bool, bool)>,
+    reader_pause: Mutex<ReaderPause>,
     reader_cv: Condvar,
     wake_tx: OwnedFd,
     shutdown: AtomicBool,
@@ -191,7 +190,25 @@ struct HolderShared {
     inner: Mutex<HolderInner>,
 }
 
+#[derive(Default)]
+struct ReaderPause {
+    requester: Option<u64>,
+    paused: bool,
+}
+
 impl HolderShared {
+    // Keep ownership of the PTY until the whole handoff reply is on the socket.
+    fn pause_for_handoff(&self) -> bool {
+        let mut pause = self.reader_pause.lock();
+        while pause.requester.is_some() && !self.shutdown.load(Ordering::Relaxed) {
+            pause.paused = true;
+            self.reader_cv.notify_all();
+            self.reader_cv.wait(&mut pause);
+        }
+        pause.paused = false;
+        self.shutdown.load(Ordering::Relaxed)
+    }
+
     fn summary(&self, inner: &HolderInner) -> SessionSummary {
         let attached = inner.sm.attached();
         SessionSummary {
@@ -287,8 +304,14 @@ pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
     };
     let sock_path = sessions_dir.join(format!("{}.sock", cfg.id));
     let tmp_sock_path = sessions_dir.join(format!("{}.tmp", cfg.id));
-    let _ = std::fs::remove_file(&tmp_sock_path);
-    let _ = std::fs::remove_file(&sock_path);
+    // Never replace a live or concurrently starting holder, even on an ID collision.
+    if sock_path.try_exists()? {
+        let err = io::Error::new(io::ErrorKind::AlreadyExists, "session ID already in use");
+        if let Some(fd) = cfg.ready_fd {
+            pty::notify_ready(fd, &err.to_string());
+        }
+        return Err(err);
+    }
 
     let listener = match UnixListener::bind(&tmp_sock_path) {
         Ok(l) => l,
@@ -452,8 +475,7 @@ pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
         master: spawned.master,
         child_pid: spawned.pid,
         adopted,
-        handed_off: AtomicBool::new(false),
-        reader_pause: Mutex::new((false, false)),
+        reader_pause: Mutex::new(ReaderPause::default()),
         reader_cv: Condvar::new(),
         wake_tx,
         shutdown: AtomicBool::new(false),
@@ -472,7 +494,7 @@ pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
 
     // Atomically publish the already-listening 0600 socket so watchers never see
     // a newly created `.sock` before `listen()` and permissions are ready.
-    if let Err(err) = std::fs::rename(&tmp_sock_path, &sock_path) {
+    if let Err(err) = std::fs::hard_link(&tmp_sock_path, &sock_path) {
         let _ = std::fs::remove_file(&tmp_sock_path);
         if let Some(fd) = cfg.ready_fd {
             pty::notify_ready(fd, &format!("publish socket: {err}"));
@@ -480,12 +502,21 @@ pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
         return Err(err);
     }
 
+    let _ = std::fs::remove_file(&tmp_sock_path);
+    let reader_shared = shared.clone();
+    let reader_handle = match thread::Builder::new().spawn(move || pty_reader_loop(reader_shared, wake_rx)) {
+        Ok(handle) => handle,
+        Err(err) => {
+            let _ = std::fs::remove_file(&sock_path);
+            if let Some(fd) = cfg.ready_fd {
+                pty::notify_ready(fd, &format!("PTY reader: {err}"));
+            }
+            return Err(err);
+        }
+    };
     if let Some(fd) = cfg.ready_fd {
         pty::notify_ready(fd, "ok");
     }
-
-    let reader_shared = shared.clone();
-    let reader_handle = thread::spawn(move || pty_reader_loop(reader_shared, wake_rx));
 
     accept_loop(shared.clone(), listener);
     let _ = reader_handle.join();
@@ -498,16 +529,8 @@ fn pty_reader_loop(shared: Arc<HolderShared>, wake_rx: OwnedFd) {
     let mut pty_open = true;
 
     loop {
-        if shared.shutdown.load(Ordering::Relaxed) {
+        if shared.pause_for_handoff() {
             break;
-        }
-        {
-            let mut pause = shared.reader_pause.lock();
-            if pause.0 {
-                pause.1 = true;
-                shared.reader_cv.notify_all();
-                return;
-            }
         }
 
         let now = Instant::now();
@@ -559,10 +582,7 @@ fn pty_reader_loop(shared: Arc<HolderShared>, wake_rx: OwnedFd) {
 
         if pfds[1].revents != 0 {
             pty::drain_wake(&wake_rx);
-            let mut pause = shared.reader_pause.lock();
-            if pause.0 {
-                pause.1 = true;
-                shared.reader_cv.notify_all();
+            if shared.pause_for_handoff() {
                 return;
             }
         }
@@ -697,7 +717,11 @@ fn accept_loop(shared: Arc<HolderShared>, listener: UnixListener) {
                 if paths::check_peer_uid(&stream).is_err() {
                     continue;
                 }
-                let _ = stream.set_nonblocking(false);
+                if stream.set_nonblocking(false).is_err()
+                    || stream.set_write_timeout(Some(HOLDER_TIMEOUT)).is_err()
+                {
+                    continue;
+                }
                 let client_id = shared.next_client_id.fetch_add(1, Ordering::Relaxed);
                 let handle = Arc::new(ClientHandle::new());
                 shared
@@ -706,7 +730,13 @@ fn accept_loop(shared: Arc<HolderShared>, listener: UnixListener) {
                     .clients
                     .insert(client_id, handle.clone());
                 let s = shared.clone();
-                thread::spawn(move || serve_client(s, client_id, handle, stream));
+                // Hitting the thread limit must not take the session down with the client.
+                if thread::Builder::new()
+                    .spawn(move || serve_client(s, client_id, handle, stream))
+                    .is_err()
+                {
+                    shared.inner.lock().clients.remove(&client_id);
+                }
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 let mut pfd = libc::pollfd {
@@ -738,7 +768,7 @@ fn serve_client(
 
     let writer_shared = shared.clone();
     let writer_handle = handle.clone();
-    let writer_thread = thread::spawn(move || {
+    let Ok(writer_thread) = thread::Builder::new().spawn(move || {
         let mut w = BufWriter::new(write_stream);
         loop {
             let next = {
@@ -763,17 +793,19 @@ fn serve_client(
                 Some(Ok((req_id, reply, attach_master))) => {
                     let (tag, body) = reply.encode();
                     if attach_master {
-                        let _ = w.flush();
-                        let _ = send_frame_with_fd(
+                        if send_frame_with_fd(
                             w.get_ref(),
                             tag,
                             req_id,
                             &body,
                             Some(writer_shared.master.as_fd()),
-                        );
-                        writer_shared.shutdown.store(true, Ordering::Relaxed);
-                        pty::ring_wake(&writer_shared.wake_tx);
-                        let _ = w.get_ref().shutdown(std::net::Shutdown::Both);
+                        )
+                        .is_ok()
+                        {
+                            let _pause = writer_shared.reader_pause.lock();
+                            writer_shared.shutdown.store(true, Ordering::Relaxed);
+                            writer_shared.reader_cv.notify_all();
+                        }
                         break;
                     } else if write_frame(&mut w, tag, req_id, &body).is_err() {
                         break;
@@ -802,7 +834,12 @@ fn serve_client(
                 None => break,
             }
         }
-    });
+        // A failed writer must also wake the reader so the client gets detached.
+        let _ = w.get_ref().shutdown(std::net::Shutdown::Both);
+    }) else {
+        cleanup_client(&shared, client_id, &handle);
+        return;
+    };
 
     let mut r = BufReader::new(stream);
     while let Ok(Some(frame)) = read_frame(&mut r) {
@@ -823,6 +860,12 @@ fn serve_client(
 
     cleanup_client(&shared, client_id, &handle);
     let _ = writer_thread.join();
+    // Also covers a writer that failed on an earlier frame with the handoff still queued.
+    let mut pause = shared.reader_pause.lock();
+    if pause.requester == Some(client_id) {
+        pause.requester = None;
+        shared.reader_cv.notify_all();
+    }
 }
 
 fn handle_holder_request(
@@ -1063,17 +1106,9 @@ fn handle_holder_request(
             handle.push_reply(req_id, HolderReply::Ok);
         }
         HolderRequest::HandOff => {
-            if shared.handed_off.swap(true, Ordering::AcqRel) {
-                handle.push_reply(
-                    req_id,
-                    HolderReply::Failed("session already handed off".into()),
-                );
-                return;
-            }
             {
                 let inner = shared.inner.lock();
                 if matches!(inner.sm.lifecycle(), SessionLifecycle::Exited(_)) {
-                    shared.handed_off.store(false, Ordering::Release);
                     handle.push_reply(
                         req_id,
                         HolderReply::Failed("cannot hand off exited session".into()),
@@ -1083,37 +1118,43 @@ fn handle_holder_request(
             }
             let paused = {
                 let mut pause = shared.reader_pause.lock();
-                pause.0 = true;
+                if pause.requester.is_some() || shared.shutdown.load(Ordering::Relaxed) {
+                    handle.push_reply(
+                        req_id,
+                        HolderReply::Failed("session already handed off".into()),
+                    );
+                    return;
+                }
+                pause.requester = Some(client_id);
                 pty::ring_wake(&shared.wake_tx);
                 let deadline = Instant::now() + Duration::from_secs(2);
-                while !pause.1 {
+                while !pause.paused {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         break;
                     }
                     shared.reader_cv.wait_for(&mut pause, remaining);
                 }
-                let ok = pause.1;
+                let ok = pause.paused;
                 if !ok {
-                    pause.0 = false;
+                    pause.requester = None;
                 }
                 ok
             };
             if !paused {
-                shared.handed_off.store(false, Ordering::Release);
                 handle.push_reply(
                     req_id,
                     HolderReply::Failed("timed out pausing PTY reader for handoff".into()),
                 );
                 return;
             }
-            let (reply, others) = {
+            let reply = {
                 let inner = shared.inner.lock();
                 let child_pid = shared.child_pid.as_raw_pid().unsigned_abs();
                 let cwd = pty::process_cwd(child_pid)
                     .map(|p| p.to_string_lossy().into_owned())
                     .or_else(|| shared.cwd.clone());
-                let reply = HolderReply::HandedOff {
+                HolderReply::HandedOff {
                     child_pid,
                     size: inner.size,
                     snapshot: inner.vt.snapshot_vt(),
@@ -1121,18 +1162,8 @@ fn handle_holder_request(
                     command: shared.command.clone(),
                     name: shared.name.clone(),
                     tags: shared.tags.clone(),
-                };
-                let others: Vec<Arc<ClientHandle>> = inner
-                    .clients
-                    .iter()
-                    .filter(|&(&cid, _)| cid != client_id)
-                    .map(|(_, c)| c.clone())
-                    .collect();
-                (reply, others)
+                }
             };
-            for c in others {
-                c.close();
-            }
             handle.push_reply_with_master(req_id, reply, true);
         }
         HolderRequest::ProcessInfo => {
@@ -1184,10 +1215,26 @@ fn cleanup_client(shared: &HolderShared, client_id: u64, handle: &Arc<ClientHand
     pty::ring_wake(&shared.wake_tx);
 }
 
+pub(crate) const HOLDER_TIMEOUT: Duration = Duration::from_secs(10);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bound the connect itself too: a stopped holder can have a full listen queue.
+fn dial_holder(path: &Path) -> io::Result<UnixStream> {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, connect, socket};
+
+    let fd = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+    let stream = UnixStream::from(fd);
+    stream.set_write_timeout(Some(DISCOVERY_TIMEOUT))?;
+    connect(&stream, &SocketAddrUnix::new(path)?)?;
+    Ok(stream)
+}
+
 /// Connect to an existing holder socket, verify peer UID, and perform the `Hello` handshake.
 pub fn connect_holder(path: &Path) -> io::Result<(UnixStream, String)> {
-    let stream = UnixStream::connect(path)?;
+    let stream = dial_holder(path)?;
     paths::check_peer_uid(&stream)?;
+    stream.set_read_timeout(Some(DISCOVERY_TIMEOUT))?;
     let (tag, body) = HolderRequest::Hello {
         major: PROTOCOL_MAJOR,
         minor: PROTOCOL_MINOR,
@@ -1201,7 +1248,12 @@ pub fn connect_holder(path: &Path) -> io::Result<(UnixStream, String)> {
     match HolderReply::decode(frame.tag, &frame.body)? {
         Some(HolderReply::Hello {
             major, session_id, ..
-        }) if major == PROTOCOL_MAJOR => Ok((stream, session_id)),
+        }) if major == PROTOCOL_MAJOR => {
+            // An attached session can stay quiet indefinitely.
+            stream.set_read_timeout(None)?;
+            stream.set_write_timeout(Some(HOLDER_TIMEOUT))?;
+            Ok((stream, session_id))
+        }
         Some(HolderReply::Failed(msg)) => Err(io::Error::other(msg)),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1213,6 +1265,7 @@ pub fn connect_holder(path: &Path) -> io::Result<(UnixStream, String)> {
 /// Query a holder's `SessionSummary` with a short one-shot connection.
 pub fn query_holder_info(path: &Path) -> io::Result<SessionSummary> {
     let (stream, _) = connect_holder(path)?;
+    stream.set_read_timeout(Some(DISCOVERY_TIMEOUT))?;
     let mut w = BufWriter::new(stream.try_clone()?);
     let (tag, body) = HolderRequest::Info.encode();
     write_frame(&mut w, tag, 2, &body)?;

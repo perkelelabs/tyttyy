@@ -4,25 +4,25 @@ use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::devices::Device;
 use crate::json::Json;
 
 const WAIT: Duration = Duration::from_secs(5);
-const MAX_ANSWER: u64 = 4 << 20;
+const MAX_ANSWER: usize = 4 << 20;
 const SOCKETS: [&str; 3] = [
     "/run/tailscale/tailscaled.sock",
     "/var/run/tailscale/tailscaled.sock",
     "/var/run/tailscaled.socket",
 ];
-/// The app of macOS has no socket for others, but its program can ask it.
-const APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 
 pub struct Tailscale {
-    /// The socket of `tailscaled` when it is not at one of the usual places.
     socket: Option<PathBuf>,
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid tailscaled response")
 }
 
 impl Tailscale {
@@ -30,93 +30,255 @@ impl Tailscale {
         Self { socket }
     }
 
-    pub fn socket(&self) -> Option<PathBuf> {
-        let usual = || SOCKETS.iter().map(PathBuf::from).find(|path| path.exists());
-        self.socket.clone().or_else(usual)
-    }
+    #[cfg(target_os = "linux")]
+    fn connect(&self) -> io::Result<UnixStream> {
+        use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 
-    fn ask(&self, path: &str, command: &[&str]) -> io::Result<Json> {
-        let answer = match self.socket() {
-            Some(socket) => {
-                let mut stream = UnixStream::connect(socket)?;
-                stream.set_read_timeout(Some(WAIT))?;
-                stream.set_write_timeout(Some(WAIT))?;
-                // Version 1.0: the answer comes in one piece and ends with the connection.
-                let head = format!(
-                    "GET /localapi/v0/{path} HTTP/1.0\r\nHost: local-tailscaled.sock\r\n\r\n"
-                );
-                stream.write_all(head.as_bytes())?;
-                let mut answer = Vec::new();
-                stream.take(MAX_ANSWER).read_to_end(&mut answer)?;
-                let answer = String::from_utf8_lossy(&answer).into_owned();
-                let (head, body) = answer
-                    .split_once("\r\n\r\n")
-                    .ok_or_else(|| io::Error::other("no answer from tailscaled"))?;
-                let status = head.lines().next().unwrap_or("");
-                if status.split(' ').nth(1) != Some("200") {
-                    return Err(io::Error::other(format!("tailscaled: {}", body.trim())));
-                }
-                body.to_owned()
-            }
-            None if cfg!(target_os = "macos") => {
-                let output = Command::new(APP)
-                    .args(command)
-                    .stdin(Stdio::null())
-                    .output()?;
-                if !output.status.success() {
-                    let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-                    return Err(io::Error::other(error));
-                }
-                String::from_utf8_lossy(&output.stdout).into_owned()
-            }
-            None => return Err(io::Error::other("there is no socket of tailscaled")),
-        };
-        Json::parse(&answer).ok_or_else(|| io::Error::other("tailscaled: not JSON"))
-    }
-
-    /// The login of the user of this device. `Ok(None)`: a device with tags has no user.
-    pub fn own_login(&self) -> io::Result<Option<String>> {
-        let status = self.ask("status?peers=false", &["status", "--json", "--peers=false"])?;
-        let own = status.get("Self");
-        let own = own.ok_or_else(|| io::Error::other("tailscaled is not connected"))?;
-        if has_tags(own) {
-            return Ok(None);
-        }
-        let Some(Json::Plain(id)) = own.get("UserID") else {
-            return Err(io::Error::other("tailscaled does not know its user"));
-        };
-        let user = status.get("User").and_then(|users| users.get(id));
-        let login = user.and_then(|user| user.get("LoginName")?.text());
-        match login {
-            Some(login) if !login.is_empty() => Ok(Some(login.to_owned())),
-            _ => Err(io::Error::other("tailscaled is not logged in")),
-        }
-    }
-
-    /// The device with this address.
-    pub fn who_is(&self, address: SocketAddr) -> io::Result<Device> {
-        let address = address.to_string();
-        // The brackets of an IPv6 address.
-        let query = address.replace('[', "%5B").replace(']', "%5D");
-        let whois = self.ask(
-            &format!("whois?addr={query}"),
-            &["whois", "--json", &address],
+        let socket = self.socket.clone()
+            .or_else(|| SOCKETS.iter().map(PathBuf::from).find(|path| path.exists()))
+            .ok_or_else(|| io::Error::other("no tailscaled socket"))?;
+        // A full Unix accept queue must not block an admission worker.
+        let fd = net::socket_with(
+            AddressFamily::UNIX, SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, None,
         )?;
-        let node = whois.get("Node");
-        let node = node.ok_or_else(|| io::Error::other("no node in the answer"))?;
-        let text = |key: &str| node.get(key).and_then(Json::text).unwrap_or("").to_owned();
-        let login = whois.get("UserProfile").and_then(|u| u.get("LoginName"));
-        let login = login
-            .and_then(Json::text)
-            .filter(|login| !has_tags(node) && !login.is_empty() && *login != "tagged-devices");
-        Ok(Device {
-            name: text("Name"),
-            id: text("StableID"),
-            login: login.map(str::to_owned),
-        })
+        net::connect(&fd, &SocketAddrUnix::new(socket.as_path())?)?;
+        let stream = UnixStream::from(fd);
+        crate::listen::trusted_uid(net::sockopt::socket_peercred(&stream)?.uid.as_raw())?;
+        stream.set_nonblocking(false)?;
+        Ok(stream)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn connect(&self) -> io::Result<UnixStream> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn ask(&self, path: &str, deadline: Instant) -> io::Result<Json> {
+        let mut stream = self.connect()?;
+        let head = format!(
+            "GET /localapi/v0/{path} HTTP/1.0\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
+        );
+        let mut request = head.as_bytes();
+        while !request.is_empty() {
+            stream.set_write_timeout(Some(left(deadline)?))?;
+            let n = stream.write(request)?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            request = &request[n..];
+        }
+        read_response(&mut stream, deadline)
+    }
+
+    pub fn own_login(&self, deadline: Instant) -> io::Result<Option<(u64, String)>> {
+        let status = self.ask("status?peers=false", deadline)?;
+        owner(&status)
+    }
+
+    pub fn who_is(&self, address: SocketAddr, deadline: Instant) -> io::Result<Device> {
+        let query = address.to_string().replace('[', "%5B").replace(']', "%5D");
+        let whois = self.ask(&format!("whois?addr={query}"), deadline)?;
+        device(&whois, address)
+    }
+
+    pub fn deadline() -> Instant {
+        Instant::now() + WAIT
     }
 }
 
-fn has_tags(node: &Json) -> bool {
-    matches!(node.get("Tags"), Some(Json::List(tags)) if !tags.is_empty())
+fn left(deadline: Instant) -> io::Result<Duration> {
+    deadline.checked_duration_since(Instant::now())
+        .filter(|t| !t.is_zero())
+        .ok_or_else(|| io::ErrorKind::TimedOut.into())
+}
+
+fn read_response(stream: &mut UnixStream, deadline: Instant) -> io::Result<Json> {
+    let mut answer = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        stream.set_read_timeout(Some(left(deadline)?))?;
+        let n = stream.read(&mut buf)?;
+        left(deadline)?;
+        if n == 0 {
+            return response(&answer);
+        }
+        if answer.len() + n > MAX_ANSWER {
+            return Err(invalid());
+        }
+        answer.extend_from_slice(&buf[..n]);
+    }
+}
+
+// HTTP/1.0 with connection close. Reject ambiguous framing, even for a valid JSON prefix.
+fn response(answer: &[u8]) -> io::Result<Json> {
+    let text = std::str::from_utf8(answer).map_err(|_| invalid())?;
+    let (head, body) = text.split_once("\r\n\r\n").ok_or_else(invalid)?;
+    let mut lines = head.split("\r\n");
+    let status = lines.next().ok_or_else(invalid)?;
+    if !(status.starts_with("HTTP/1.0 200 ") || status.starts_with("HTTP/1.1 200 "))
+        || status.contains(['\n', '\r'])
+    {
+        return Err(invalid());
+    }
+    let mut length = false;
+    for line in lines {
+        let (key, value) = line.split_once(':').ok_or_else(invalid)?;
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || value.contains(['\n', '\r', '\0']) || key.eq_ignore_ascii_case("transfer-encoding")
+        {
+            return Err(invalid());
+        }
+        if key.eq_ignore_ascii_case("content-length") {
+            let value = value.trim_matches([' ', '\t']);
+            if length || !value.bytes().all(|b| b.is_ascii_digit())
+                || value.parse::<usize>().ok() != Some(body.len())
+            {
+                return Err(invalid());
+            }
+            length = true;
+        }
+    }
+    Json::parse(body).ok_or_else(invalid)
+}
+
+fn tagged(node: &Json) -> io::Result<bool> {
+    match node.get("Tags") {
+        None => Ok(false),
+        Some(Json::Plain(v)) if v == "null" => Ok(false),
+        Some(Json::List(tags)) if tags.iter().all(|tag| {
+            tag.text().is_some_and(|s| s.starts_with("tag:") && s.len() > 4)
+        }) => Ok(!tags.is_empty()),
+        _ => Err(invalid()),
+    }
+}
+
+fn user_id(node: &Json, key: &str) -> io::Result<u64> {
+    let Some(Json::Plain(id)) = node.get(key) else {
+        return Err(invalid());
+    };
+    id.parse().ok().filter(|id| *id != 0).ok_or_else(invalid)
+}
+
+fn login(user: &Json, id: u64) -> io::Result<String> {
+    let name = user.get("LoginName").and_then(Json::text).ok_or_else(invalid)?;
+    if user_id(user, "ID")? != id || !valid_login(name) {
+        return Err(invalid());
+    }
+    Ok(name.to_owned())
+}
+
+pub fn valid_login(name: &str) -> bool {
+    !name.is_empty() && !name.eq_ignore_ascii_case("tagged-devices")
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn owner(status: &Json) -> io::Result<Option<(u64, String)>> {
+    if status.get("BackendState").and_then(Json::text) != Some("Running") {
+        return Err(io::Error::other("tailscaled is not connected"));
+    }
+    let own = status.get("Self").ok_or_else(invalid)?;
+    if tagged(own)? {
+        return Ok(None);
+    }
+    let id = user_id(own, "UserID")?;
+    let user = status.get("User").and_then(|users| users.get(&id.to_string())).ok_or_else(invalid)?;
+    Ok(Some((id, login(user, id)?)))
+}
+
+fn device(whois: &Json, address: SocketAddr) -> io::Result<Device> {
+    let node = whois.get("Node").ok_or_else(invalid)?;
+    let text = |key: &str| node.get(key).and_then(Json::text)
+        .filter(|s| crate::devices::valid_entry(s)).ok_or_else(invalid);
+    let id = text("StableID")?;
+    let name = text("Name")?;
+    if id.contains('.') {
+        return Err(invalid());
+    }
+    let Some(Json::List(addresses)) = node.get("Addresses") else {
+        return Err(invalid());
+    };
+    let ip = address.ip();
+    let host = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
+    if !addresses.iter().any(|a| a.text() == Some(host.as_str()))
+        || node.get("Expired").is_some_and(|v| !matches!(v, Json::Plain(p) if p == "false"))
+    {
+        return Err(invalid());
+    }
+    let user_id = user_id(node, "User")?;
+    let login = if tagged(node)? {
+        None
+    } else {
+        let profile = whois.get("UserProfile").ok_or_else(invalid)?;
+        Some(login(profile, user_id)?)
+    };
+    Ok(Device { name: name.into(), id: id.into(), login, user_id })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_complete_unambiguous_answer_counts() {
+        assert!(response(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}").is_ok());
+        for answer in [
+            &b"bad 200 OK\r\n\r\n{}"[..],
+            b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\n{}",
+            b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\ncontent-length: 2\r\n\r\n{}",
+            b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{}",
+            b"HTTP/1.0 200 OK\r\n\r\n\"\xff\"",
+        ] {
+            assert!(response(answer).is_err());
+        }
+    }
+
+    #[test]
+    fn slow_and_oversized_replies_fail() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        server.write_all(b"HTTP/1.0 200 OK\r\n\r\n{}").unwrap();
+        assert!(read_response(&mut client, Instant::now()).is_err());
+        let writer = std::thread::spawn(move || {
+            let _ = server.write_all(&vec![b' '; MAX_ANSWER]);
+        });
+        let err = read_response(&mut client, Tailscale::deadline()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        drop(client);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn owner_must_be_live_and_consistent() {
+        let status = r#"{"BackendState":"Running","Self":{"UserID":42,"Tags":null},"User":{"42":{"ID":42,"LoginName":"me"}}}"#;
+        assert_eq!(owner(&Json::parse(status).unwrap()).unwrap(), Some((42, "me".to_owned())));
+        for bad in [
+            status.replace("Running", "Stopped"),
+            status.replace("null", "false"),
+            status.replace("null", "[null]"),
+            status.replace("42", "0"),
+            status.replace("\"ID\":42", "\"ID\":1"),
+            status.replace("\"me\"", "\" \""),
+        ] {
+            assert!(owner(&Json::parse(&bad).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn identity_must_match_the_queried_address_and_profile() {
+        let who = r#"{"Node":{"StableID":"n1CNTRL","Name":"one.tail.","Addresses":["fd7a::1/128"],"User":42,"Tags":null},"UserProfile":{"ID":42,"LoginName":"me"}}"#;
+        let addr = "[fd7a::1]:9092".parse().unwrap();
+        assert!(device(&Json::parse(who).unwrap(), addr).is_ok());
+        for bad in [
+            who.replace("null", "{}"),
+            who.replace("n1CNTRL", ""),
+            who.replace("n1CNTRL", "one.tail."),
+            who.replace("one.tail.", ""),
+            who.replace("fd7a::1", "fd7a::2"),
+            who.replace("\"ID\":42", "\"ID\":7"),
+            who.replace("\"me\"", "\"tagged-devices\""),
+            who.replace("\"Tags\"", "\"Expired\":true,\"Tags\""),
+        ] {
+            assert!(device(&Json::parse(&bad).unwrap(), addr).is_err());
+        }
+    }
 }

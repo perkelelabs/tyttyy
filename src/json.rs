@@ -1,5 +1,7 @@
 //! Reads the JSON that Tailscale answers with. Only what that needs: no numbers as numbers.
 
+use std::collections::HashMap;
+
 /// The deepest value. The answers of Tailscale have less than ten.
 const MAX_DEPTH: u32 = 64;
 
@@ -9,20 +11,20 @@ pub enum Json {
     Plain(String),
     Text(String),
     List(Vec<Json>),
-    Map(Vec<(String, Json)>),
+    Map(HashMap<String, Json>),
 }
 
 impl Json {
     /// `None` when `text` is not one JSON value.
     pub fn parse(text: &str) -> Option<Self> {
         let mut rest = text;
-        let value = value(&mut rest, 0)?;
-        rest.trim_start().is_empty().then_some(value)
+        let value = value(&mut rest, 0, &mut 65_536)?;
+        rest.trim_start_matches([' ', '\t', '\n', '\r']).is_empty().then_some(value)
     }
 
     pub fn get(&self, key: &str) -> Option<&Self> {
         match self {
-            Self::Map(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            Self::Map(entries) => entries.get(key),
             _ => None,
         }
     }
@@ -36,15 +38,16 @@ impl Json {
 }
 
 fn skip(rest: &mut &str, token: char) -> Option<()> {
-    *rest = rest.trim_start().strip_prefix(token)?;
+    *rest = rest.trim_start_matches([' ', '\t', '\n', '\r']).strip_prefix(token)?;
     Some(())
 }
 
-fn value(rest: &mut &str, depth: u32) -> Option<Json> {
+fn value(rest: &mut &str, depth: u32, remaining: &mut usize) -> Option<Json> {
+    *remaining = remaining.checked_sub(1)?;
     if depth > MAX_DEPTH {
         return None;
     }
-    *rest = rest.trim_start();
+    *rest = rest.trim_start_matches([' ', '\t', '\n', '\r']);
     match rest.chars().next()? {
         '"' => text(rest).map(Json::Text),
         '[' => {
@@ -54,7 +57,7 @@ fn value(rest: &mut &str, depth: u32) -> Option<Json> {
                 return Some(Json::List(items));
             }
             loop {
-                items.push(value(rest, depth + 1)?);
+                items.push(value(rest, depth + 1, remaining)?);
                 if skip(rest, ',').is_none() {
                     skip(rest, ']')?;
                     return Some(Json::List(items));
@@ -63,15 +66,17 @@ fn value(rest: &mut &str, depth: u32) -> Option<Json> {
         }
         '{' => {
             skip(rest, '{')?;
-            let mut entries = Vec::new();
+            let mut entries = HashMap::new();
             if skip(rest, '}').is_some() {
                 return Some(Json::Map(entries));
             }
             loop {
-                *rest = rest.trim_start();
+                *rest = rest.trim_start_matches([' ', '\t', '\n', '\r']);
                 let key = text(rest)?;
                 skip(rest, ':')?;
-                entries.push((key, value(rest, depth + 1)?));
+                if entries.insert(key, value(rest, depth + 1, remaining)?).is_some() {
+                    return None;
+                }
                 if skip(rest, ',').is_none() {
                     skip(rest, '}')?;
                     return Some(Json::Map(entries));
@@ -82,9 +87,30 @@ fn value(rest: &mut &str, depth: u32) -> Option<Json> {
             let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && !"+-.".contains(c));
             let (plain, after) = rest.split_at(end.unwrap_or(rest.len()));
             *rest = after;
-            (!plain.is_empty()).then(|| Json::Plain(plain.to_owned()))
+            (matches!(plain, "true" | "false" | "null") || number(plain))
+                .then(|| Json::Plain(plain.to_owned()))
         }
     }
+}
+
+fn number(token: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut mantissa = token.strip_prefix('-').unwrap_or(token);
+    if let Some((before, exponent)) = mantissa.split_once(['e', 'E']) {
+        if !digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent)) {
+            return false;
+        }
+        mantissa = before;
+    }
+    let integer = if let Some((before, fraction)) = mantissa.split_once('.') {
+        if !digits(fraction) {
+            return false;
+        }
+        before
+    } else {
+        mantissa
+    };
+    digits(integer) && (integer == "0" || !integer.starts_with('0'))
 }
 
 fn text(rest: &mut &str) -> Option<String> {
@@ -105,6 +131,9 @@ fn text(rest: &mut &str) -> Option<String> {
                 'u' => {
                     let mut unit = || {
                         let hex = chars.as_str().get(..4)?;
+                        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return None;
+                        }
                         chars.nth(3)?;
                         u16::from_str_radix(hex, 16).ok()
                     };
@@ -113,6 +142,9 @@ fn text(rest: &mut &str) -> Option<String> {
                         chars.next().filter(|c| *c == '\\')?;
                         chars.next().filter(|c| *c == 'u')?;
                         let hex = chars.as_str().get(..4)?;
+                        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return None;
+                        }
                         chars.nth(3)?;
                         let second = u16::from_str_radix(hex, 16).ok()?;
                         char::decode_utf16([first, second]).next()?.ok()?
@@ -123,6 +155,7 @@ fn text(rest: &mut &str) -> Option<String> {
                 c @ ('"' | '\\' | '/') => c,
                 _ => return None,
             }),
+            c if c < ' ' => return None,
             c => out.push(c),
         }
     }
@@ -157,6 +190,9 @@ mod tests {
             "{} {}",
             r#""\u12""#,
             r#""\ud800x""#,
+            "truth", "01", "1e", "1.", "-.1", "+0", "null\u{a0}", "\"a\n\"",
+            r#""\u+041""#,
+            r#"{"Tags":null,"T\u0061gs":["tag:server"]}"#,
             &deep,
         ] {
             assert_eq!(Json::parse(text), None, "{:.20}", text);

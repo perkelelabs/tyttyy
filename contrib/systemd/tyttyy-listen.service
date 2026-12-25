@@ -1,5 +1,5 @@
 # The sessions of this user for his other devices in the tailnet (docs/listen.md).
-# Say which devices get in: ~/.config/tyttyy/devices, else all of them do.
+# Say which devices get in: ~/.config/tyttyy/devices, required.
 # Copy it to ~/.config/systemd/user/, then: systemctl --user enable --now tyttyy-listen
 [Unit]
 Description=Terminal sessions for the tailnet (tyttyy)

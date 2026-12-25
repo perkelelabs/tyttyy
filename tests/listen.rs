@@ -1,6 +1,8 @@
 //! `tyttyy listen` with a Tailscale that is not one, the streams of the client protocol, and
 //! the program next to an older version of itself.
 
+#![cfg(target_os = "linux")]
+
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -30,8 +32,8 @@ struct Dir(PathBuf);
 impl Dir {
     fn new() -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = PathBuf::from(format!("/tmp/ptl-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&path).unwrap();
+        let path = PathBuf::from(format!("/tmp/ptl-{}-{n}", tyttyy::paths::generate_session_id()));
+        std::fs::create_dir(&path).unwrap();
         Self(path)
     }
 }
@@ -62,9 +64,13 @@ fn copy(from: impl AsRef<OsStr>, to: impl AsRef<OsStr>) {
 
 /// Answers like the LocalAPI: 100.64.0.1 and .5 are of the owner, .2 of another user, .3 has tags.
 fn fake_tailscaled(dir: &Path, own_tags: &str) -> PathBuf {
+    let file = dir.join("config/tyttyy/devices");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, "box1\nbox2\nbox3\nbox4\n").unwrap();
     let path = dir.join("tailscaled.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let own_tags = own_tags.to_owned();
+    let state = dir.to_path_buf();
     thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
@@ -78,15 +84,25 @@ fn fake_tailscaled(dir: &Path, own_tags: &str) -> PathBuf {
             // The host name is what the device says itself.
             let user = |login: &str, tags: &str| {
                 format!(
-                    r#"{{"Node":{{"ID":1,"StableID":"n{last}CNTRL","Name":"box{last}.tail1.ts.net.","Hostinfo":{{"Hostname":"phone"}},"Tags":{tags}}},"UserProfile":{{"ID":2,"LoginName":"{login}"}},"CapMap":null}}"#
+                    r#"{{"Node":{{"ID":1,"User":42,"Addresses":["100.64.0.{last}/32"],"StableID":"n{last}CNTRL","Name":"box{last}.tail1.ts.net.","Hostinfo":{{"Hostname":"phone"}},"Tags":{tags}}},"UserProfile":{{"ID":42,"LoginName":"{login}"}},"CapMap":null}}"#
                 )
             };
             let body = if line.contains("/status?") {
+                let owner = if state.join("changed").exists() { "new@example.com" } else { OWNER };
                 format!(
-                    r#"{{"Self":{{"UserID":42,"Tags":{own_tags}}},"User":{{"42":{{"ID":42,"LoginName":"{OWNER}"}}}}}}"#
+                    r#"{{"BackendState":"Running","Self":{{"UserID":42,"Tags":{own_tags}}},"User":{{"42":{{"ID":42,"LoginName":"{owner}"}}}}}}"#
                 )
             } else if ["1", "5"].contains(&last) {
+                if state.join("hold").exists() {
+                    std::fs::write(state.join("checking"), "").unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while state.join("hold").exists() && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
                 user(OWNER, "null")
+            } else if last == "6" {
+                user(OWNER, "null").replace(":42", ":43")
             } else if line.contains("addr=100.64.0.2:") {
                 user("you@example.com", "null")
             } else if line.contains("addr=100.64.0.3:") {
@@ -120,7 +136,7 @@ impl Listener {
             .args(["listen", "--port", "0"])
             .args(args)
             .env("TYTTYY_STATE_DIR", dir)
-            .env("XDG_CONFIG_HOME", dir)
+            .env("XDG_CONFIG_HOME", dir.join("config"))
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -146,9 +162,13 @@ impl Listener {
         Self { child, port, log }
     }
 
-    /// Without the check of the identity.
     fn open(dir: &Path) -> Self {
-        Self::start(Path::new(NEW), dir, &["--no-identity-check"])
+        Self::with_proxy(Path::new(NEW), dir)
+    }
+
+    fn with_proxy(binary: &Path, dir: &Path) -> Self {
+        let socket = fake_tailscaled(dir, "null");
+        Self::start(binary, dir, &["--tailscaled", socket.to_str().unwrap()])
     }
 
     fn connect(&self) -> TcpStream {
@@ -178,7 +198,7 @@ impl Listener {
     }
 
     fn client(&self) -> Client {
-        Client::new(self.connect())
+        Client::new(self.device(1))
     }
 }
 
@@ -315,7 +335,10 @@ impl Client {
 
 /// Whether the server closes without a word.
 fn is_refused(mut stream: TcpStream) -> bool {
-    matches!(stream.read(&mut [0; 16]), Ok(0) | Err(_))
+    match stream.read(&mut [0; 16]) {
+        Ok(n) => n == 0,
+        Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+    }
 }
 
 #[test]
@@ -348,15 +371,51 @@ fn only_the_devices_of_the_owner_get_in() {
 }
 
 #[test]
+fn identity_changes_and_equal_names_with_different_ids_are_refused() {
+    let dir = Dir::new();
+    let listener = Listener::open(&dir.0);
+    let status = Command::new(NEW)
+        .args(["listen", "--port", "0", "--owner", "new@example.com", "--tailscaled"])
+        .arg(dir.0.join("tailscaled.sock"))
+        .status().unwrap();
+    assert!(!status.success());
+    std::fs::write(dir.0.join("config/tyttyy/devices"), "box1\nbox6\n").unwrap();
+    assert!(is_refused(listener.device(6)));
+    std::fs::write(dir.0.join("changed"), "").unwrap();
+    assert!(is_refused(listener.device(1)));
+}
+
+#[test]
+fn queued_hello_after_fin_is_never_passed_to_a_front() {
+    let dir = Dir::new();
+    let listener = Listener::open(&dir.0);
+    std::fs::write(dir.0.join("hold"), "").unwrap();
+    let mut stream = listener.device(1);
+    let (tag, body) = ClientRequest::Hello { major: 1, minor: 3 }.encode();
+    tyttyy::proto::write_frame(&mut stream, tag, 1, &body).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !dir.0.join("checking").exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    stream.shutdown(Shutdown::Write).unwrap();
+    std::fs::remove_file(dir.0.join("hold")).unwrap();
+    assert!(is_refused(stream));
+    assert!(listener.logs("refused a connection"));
+    listener.client();
+}
+
+#[test]
 fn a_list_lets_in_only_its_devices() {
     let dir = Dir::new();
     let socket = fake_tailscaled(&dir.0, "null");
     let args = ["--tailscaled", socket.to_str().unwrap()];
     // The file at its usual place counts without an option and without a restart.
+    std::fs::remove_file(dir.0.join("config/tyttyy/devices")).unwrap();
     let listener = Listener::start(Path::new(NEW), &dir.0, &args);
-    assert!(listener.logs("ALL devices"));
-    Client::new(listener.device(5));
-    let file = dir.0.join("tyttyy/devices");
+    assert!(listener.logs("nobody"));
+    assert!(is_refused(listener.device(5)));
+    let file = dir.0.join("config/tyttyy/devices");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     // Neither the name that the device says itself nor a device of another user.
     std::fs::write(&file, "phone\nbox1 # mine\nbox2\nbox3\n").unwrap();
@@ -443,7 +502,26 @@ fn the_check_cannot_be_left_out_by_accident() {
         .args(["listen", "--port", "0", "--address", "0.0.0.0"])
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--no-identity-check"));
+    assert!(!output.status.success());
+    for args in [vec!["--owner", ""], vec!["--no-identity-check"]] {
+        assert!(!Command::new(NEW).args(["listen", "--port", "0"])
+            .args(args).output().unwrap().status.success());
+    }
+}
+
+#[test]
+fn network_requires_one_hello_and_cannot_switch_to_udp() {
+    let dir = Dir::new();
+    let listener = Listener::open(&dir.0);
+    let stream = listener.device(1);
+    let client = Client(FrontClient::new(Box::new(stream.try_clone().unwrap()), Box::new(stream)));
+    assert!(matches!(client.call(ClientRequest::Sessions), ClientReply::Failed(_)));
+    hello(&client, 3);
+    assert!(matches!(client.call(ClientRequest::Hello { major: 1, minor: 0 }), ClientReply::Failed(_)));
+    assert!(matches!(client.call(ClientRequest::OpenUdp { bind_ip: None }), ClientReply::Failed(_)));
+    let mut large = listener.device(1);
+    large.write_all(&(64u32 << 20).to_le_bytes()).unwrap();
+    assert!(is_refused(large));
 }
 
 #[test]
@@ -455,12 +533,12 @@ fn a_client_that_went_away_without_a_word_is_noticed() {
     std::fs::write(dir.0.join("script"), script).unwrap();
     copy(dir.0.join("script"), &program);
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let listener = Listener::start(&program, &dir.0, &["--no-identity-check"]);
+    let listener = Listener::with_proxy(&program, &dir.0);
     // It reads, but never answers a ping. Then one that does not even say hello.
-    for says_hello in [true, false] {
-        let mut stream = listener.connect();
-        if says_hello {
-            let (tag, body) = ClientRequest::Hello { major: 1, minor: 3 }.encode();
+    for version in [Some((1, 3)), Some((2, 1)), None] {
+        let mut stream = listener.device(1);
+        if let Some((major, minor)) = version {
+            let (tag, body) = ClientRequest::Hello { major, minor }.encode();
             tyttyy::proto::write_frame(&mut stream, tag, 1, &body).unwrap();
         }
         let started = Instant::now();
@@ -474,8 +552,8 @@ fn a_client_that_went_away_without_a_word_is_noticed() {
     }
     // A client that answers stays, and so does one that is too old to be asked.
     let new = listener.client();
-    let (tag, body) = ClientRequest::Hello { major: 1, minor: 2 }.encode();
-    let mut old = listener.connect();
+    let (tag, body) = ClientRequest::Hello { major: 1, minor: 0 }.encode();
+    let mut old = listener.device(1);
     tyttyy::proto::write_frame(&mut old, tag, 1, &body).unwrap();
     let until = Instant::now() + Duration::from_secs(5);
     while Instant::now() < until {
@@ -605,7 +683,8 @@ fn a_download_does_not_stop_the_typing() {
     let dir = Dir::new();
     let listener = Listener::open(&dir.0);
     let port = slow_network(listener.port);
-    let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream.write_all(&proxy_header([100, 64, 0, 1])).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
@@ -702,7 +781,7 @@ fn sessions_of_an_old_version_live_on_after_an_update() {
     copy(NEW, &new);
     std::fs::rename(&new, &program).unwrap();
 
-    let listener = Listener::start(&program, &dir.0, &["--no-identity-check"]);
+    let listener = Listener::with_proxy(&program, &dir.0);
     let client = listener.client();
     match client.call(ClientRequest::Sessions) {
         ClientReply::Sessions(list) => assert_eq!(list.len(), sessions.len()),
@@ -782,11 +861,13 @@ fn a_listener_starts_sessions_after_its_file_was_replaced() {
     let dir = Dir::new();
     let program = dir.0.join("tyttyy");
     copy(NEW, &program);
-    let listener = Listener::start(&program, &dir.0, &["--no-identity-check"]);
+    let listener = Listener::with_proxy(&program, &dir.0);
     let before = listener.client();
     let new = dir.0.join("new");
     copy(NEW, &new);
     std::fs::rename(&new, &program).unwrap();
+    // A real file can have Linux's deletion marker in its name.
+    std::fs::write(dir.0.join("tyttyy (deleted)"), "unrelated").unwrap();
     before.spawn("cat");
     listener.client().spawn("cat");
     if cfg!(target_os = "linux") {

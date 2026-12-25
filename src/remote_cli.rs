@@ -284,8 +284,8 @@ impl RemoteFront {
             return Err(err);
         }
 
-        // Over UDP, retry idempotent/sequenced RPCs once if a packet drops.
-        if self.udp.is_some() {
+        // Older fronts do not cache replies by request ID.
+        if self.udp.is_some() && retryable(&req) {
             let deadline = Instant::now() + REQUEST_TIMEOUT;
             let mut next_retry = Instant::now() + Duration::from_millis(300);
             loop {
@@ -473,6 +473,22 @@ impl Drop for RemoteFront {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn retryable(req: &ClientRequest) -> bool {
+    matches!(req,
+        ClientRequest::Hello { .. }
+            | ClientRequest::Sessions
+            | ClientRequest::Attach { .. }
+            | ClientRequest::Detach { .. }
+            | ClientRequest::Ack { .. }
+            | ClientRequest::Subscribe { .. }
+            | ClientRequest::Report { .. }
+            | ClientRequest::History { .. }
+            | ClientRequest::ProcessInfo { .. }
+            | ClientRequest::Input { seq: 1.., .. }
+            | ClientRequest::Resize { seq: 1.., .. }
+    )
 }
 
 fn channel_for_request(req: &ClientRequest) -> u32 {
@@ -882,4 +898,24 @@ pub fn run_bridge_stdio(host: &str, allow_udp: bool, verbose: bool) -> Result<()
     let _ = ticker_thread.join();
     let _ = stdout_thread.join();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lost_udp_reply_cannot_repeat_a_spawn_or_signal() {
+        assert!(!retryable(&ClientRequest::Spawn {
+            name: None,
+            command: vec!["cat".into()],
+            cwd: None,
+            env: vec![],
+            size: Default::default(),
+            tags: vec![],
+        }));
+        assert!(!retryable(&ClientRequest::Kill { session: "test".into(), signal: 15 }));
+        assert!(!retryable(&ClientRequest::Forget { session: "test".into() }));
+        assert!(retryable(&ClientRequest::Sessions));
+    }
 }

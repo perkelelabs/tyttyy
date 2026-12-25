@@ -1,7 +1,6 @@
 //! Command-line interface for the single `tyttyy` binary.
 
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::net::Ipv4Addr;
 use std::os::fd::{AsFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -374,25 +373,21 @@ fn cmd_listen(host: Option<&str>, args: Vec<String>) -> Result<(), String> {
         return Err("listen works only on this machine".into());
     }
     let mut config = listen::Config {
-        address: Ipv4Addr::LOCALHOST.into(),
         port: listen::DEFAULT_PORT,
         owner: None,
         devices: Vec::new(),
         devices_file: None,
         tailscaled: None,
-        check_identity: true,
     };
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("missing value for {flag}"));
         match flag.as_str() {
             "--port" => config.port = value()?.parse().map_err(|_| "invalid --port")?,
-            "--owner" => config.owner = Some(value()?).filter(|owner| !owner.is_empty()),
+            "--owner" => config.owner = Some(value()?),
             "--device" => config.devices.push(value()?),
             "--devices" => config.devices_file = Some(value()?.into()),
             "--tailscaled" => config.tailscaled = Some(value()?.into()),
-            "--address" => config.address = value()?.parse().map_err(|_| "invalid --address")?,
-            "--no-identity-check" => config.check_identity = false,
             other => return Err(format!("unknown flag '{other}'")),
         }
     }

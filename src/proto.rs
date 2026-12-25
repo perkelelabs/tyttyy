@@ -200,6 +200,18 @@ pub fn write_frame(w: &mut impl Write, tag: u8, req_id: u64, body: &[u8]) -> io:
 
 /// Read one frame; returns `Ok(None)` on clean EOF before the length header.
 pub fn read_frame(r: &mut impl Read) -> io::Result<Option<RawFrame>> {
+    let Some((mut frame, size)) = read_frame_header(r, MAX_FRAME)? else {
+        return Ok(None);
+    };
+    frame.body.resize(size, 0);
+    r.read_exact(&mut frame.body)?;
+    Ok(Some(frame))
+}
+
+pub(crate) fn read_frame_header(
+    r: &mut impl Read,
+    limit: usize,
+) -> io::Result<Option<(RawFrame, usize)>> {
     let mut len_buf = [0u8; 4];
     match r.read_exact(&mut len_buf) {
         Ok(()) => {}
@@ -207,18 +219,17 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Option<RawFrame>> {
         Err(err) => return Err(err),
     }
     let payload_len = u32::from_le_bytes(len_buf) as usize;
-    if !(9..=MAX_FRAME).contains(&payload_len) {
+    if !(9..=limit).contains(&payload_len) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid frame length {payload_len}"),
         ));
     }
-    let mut payload = vec![0u8; payload_len];
-    r.read_exact(&mut payload)?;
-    let tag = payload[0];
-    let req_id = u64::from_le_bytes(payload[1..9].try_into().unwrap());
-    let body = payload[9..].to_vec();
-    Ok(Some(RawFrame { tag, req_id, body }))
+    let mut header = [0; 9];
+    r.read_exact(&mut header)?;
+    let tag = header[0];
+    let req_id = u64::from_le_bytes(header[1..].try_into().unwrap());
+    Ok(Some((RawFrame { tag, req_id, body: Vec::new() }, payload_len - 9)))
 }
 
 #[cfg(not(target_vendor = "apple"))]

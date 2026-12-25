@@ -6,7 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, UdpSocket};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,20 +32,7 @@ use crate::udp::{
     UdpSender,
 };
 
-/// Unlink a socket path only if a second probe after a short delay still returns
-/// `ConnectionRefused`, preventing races against newly starting holders.
-fn remove_if_dead_socket(path: &Path) -> bool {
-    thread::sleep(Duration::from_millis(15));
-    match UnixStream::connect(path) {
-        Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
-            std::fs::remove_file(path).is_ok()
-        }
-        _ => false,
-    }
-}
-
-/// Scan `<state_dir>/sessions/*.sock`, cleaning up dead sockets, and return all live
-/// session summaries sorted by creation time.
+/// Discovery is read-only. Another holder can publish a socket between a probe and unlink.
 pub fn list_sessions(state_dir: &Path) -> io::Result<Vec<SessionSummary>> {
     let dir = paths::sessions_dir(state_dir);
     let entries = match std::fs::read_dir(&dir) {
@@ -58,12 +46,8 @@ pub fn list_sessions(state_dir: &Path) -> io::Result<Vec<SessionSummary>> {
         if path.extension().and_then(|e| e.to_str()) != Some("sock") {
             continue;
         }
-        match holder::query_holder_info(&path) {
-            Ok(summary) => out.push(summary),
-            Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
-                remove_if_dead_socket(&path);
-            }
-            Err(_) => {}
+        if let Ok(summary) = holder::query_holder_info(&path) {
+            out.push(summary);
         }
     }
     out.sort_by_key(|s| (s.created_unix_ms, s.id.clone()));
@@ -96,8 +80,8 @@ const DEFAULT_PING_SECS: u64 = 20;
 /// What is known of the other end of a network connection.
 struct Peer {
     heard: Mutex<Instant>,
-    /// The minor version of the client, 0 before its `Hello`.
-    minor: AtomicU64,
+    /// Version 1.0 is a valid legacy client, distinct from a missing Hello.
+    minor: Mutex<Option<u16>>,
 }
 
 /// Notes when something came from the client.
@@ -111,34 +95,39 @@ impl<R: Read> Read for Heard<R> {
     }
 }
 
-/// Behind `tailscale serve` the connection is one with this machine, and the keepalive of TCP
-/// says nothing about the other device: so ask the client itself. One older than 1.3 cannot
-/// answer.
-fn watch_peer(shared: Arc<FrontShared>) {
+fn ping_interval() -> Duration {
     let secs = std::env::var("TYTTYY_PING_SECS").ok();
     let secs = secs.and_then(|v| v.parse().ok()).filter(|secs| *secs > 0);
-    let every = Duration::from_secs(secs.unwrap_or(DEFAULT_PING_SECS));
-    let mut asked = Instant::now();
+    Duration::from_secs(secs.unwrap_or(DEFAULT_PING_SECS))
+}
+
+/// TCP keepalive behind `tailscale serve` only checks the local proxy. Ask the client itself.
+/// Clients before 1.3 cannot answer.
+fn watch_peer(shared: Arc<FrontShared>, socket: Arc<TcpStream>, every: Duration) {
+    let started = Instant::now();
+    let mut asked = started;
     while !shared.stop.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(100));
-        let minor = shared.peer.minor.load(Ordering::Relaxed);
-        if minor != 0 && minor < PING_MINOR {
+        let minor = *shared.peer.minor.lock();
+        if minor.is_some_and(|m| u64::from(m) < PING_MINOR) {
             continue;
         }
-        if shared.peer.heard.lock().elapsed() > every * 3 {
-            // The reader gets the end of the connection then.
-            unsafe { libc::shutdown(libc::STDIN_FILENO, libc::SHUT_RDWR) };
+        let idle = if minor.is_none() { started.elapsed() } else { shared.peer.heard.lock().elapsed() };
+        if idle >= every.saturating_mul(3) {
+            // Both the reader and the writer can be blocked on a silent peer.
+            let _ = socket.shutdown(Shutdown::Both);
             return;
         }
-        if minor != 0 && asked.elapsed() >= every {
+        if minor.is_some() && asked.elapsed() >= every {
             asked = Instant::now();
-            shared.send_stdio_only(0, ClientReply::Ping);
+            shared.out.try_ping();
         }
     }
 }
 
 struct HolderLink {
     session_id: String,
+    stream: UnixStream,
     writer: Mutex<BufWriter<UnixStream>>,
     next_req: AtomicU64,
     pending: Mutex<HashMap<u64, Sender<HolderReply>>>,
@@ -146,13 +135,31 @@ struct HolderLink {
 }
 
 impl HolderLink {
-    fn send_no_wait(&self, req: HolderRequest) -> io::Result<()> {
+    fn disconnect(&self) {
+        self.dead.store(true, Ordering::Relaxed);
+        self.pending.lock().clear();
+        // Another thread may be blocked in write_frame with the writer lock.
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+
+    fn send(&self, req_id: u64, req: HolderRequest) -> io::Result<()> {
         let (tag, body) = req.encode();
         let mut w = self.writer.lock();
-        write_frame(&mut *w, tag, 0, &body)
+        let result = write_frame(&mut *w, tag, req_id, &body);
+        drop(w);
+        if result.is_err() {
+            // A partial frame cannot be followed by another request.
+            self.disconnect();
+        }
+        result
+    }
+
+    fn send_no_wait(&self, req: HolderRequest) -> io::Result<()> {
+        self.send(0, req)
     }
 
     fn call(&self, req: HolderRequest) -> io::Result<HolderReply> {
+        let mut pending = self.pending.lock();
         if self.dead.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -161,20 +168,19 @@ impl HolderLink {
         }
         let req_id = self.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        self.pending.lock().insert(req_id, tx);
-        let (tag, body) = req.encode();
-        let write_res = {
-            let mut w = self.writer.lock();
-            write_frame(&mut *w, tag, req_id, &body)
-        };
-        if let Err(err) = write_res {
+        pending.insert(req_id, tx);
+        drop(pending);
+        if let Err(err) = self.send(req_id, req) {
             self.pending.lock().remove(&req_id);
-            self.dead.store(true, Ordering::Relaxed);
             return Err(err);
         }
-        match rx.recv_timeout(Duration::from_secs(10)) {
+        match rx.recv_timeout(holder::HOLDER_TIMEOUT) {
             Ok(reply) => Ok(reply),
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "holder disconnected",
+            )),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.pending.lock().remove(&req_id);
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -216,9 +222,9 @@ struct FrontShared {
 impl FrontShared {
     fn send_client(&self, req_id: u64, reply: ClientReply) {
         // Route unsolicited traffic and UDP-originated replies over UDP once a peer is active.
-        if let Some(udp_state) = self.udp.lock().clone()
-            && let Some(peer) = *udp_state.peer.lock()
-        {
+        let udp = self.udp.lock().clone();
+        let peer = udp.as_ref().and_then(|state| *state.peer.lock());
+        if let (Some(udp_state), Some(peer)) = (udp, peer) {
             let channel = match &reply {
                 ClientReply::Output { session, .. }
                 | ClientReply::EchoAck { session, .. }
@@ -297,44 +303,29 @@ impl FrontShared {
 
     fn connect_socket(self: &Arc<Self>, sock_path: &Path) -> io::Result<Arc<HolderLink>> {
         let (stream, session_id) = holder::connect_holder(sock_path)?;
-        let read_stream = stream.try_clone()?;
         let link = Arc::new(HolderLink {
             session_id: session_id.clone(),
+            stream: stream.try_clone()?,
             writer: Mutex::new(BufWriter::new(stream)),
             next_req: AtomicU64::new(10),
             pending: Mutex::new(HashMap::new()),
             dead: AtomicBool::new(false),
         });
 
-        let dead_prev = {
-            let mut map = self.holders.lock();
-            if let Some(existing) = map.get(&session_id)
-                && !existing.dead.load(Ordering::Relaxed)
-            {
-                let existing = existing.clone();
-                drop(map);
-                let _ = link
-                    .writer
-                    .lock()
-                    .get_ref()
-                    .shutdown(std::net::Shutdown::Both);
-                return Ok(existing);
-            }
-            map.insert(session_id.clone(), link.clone())
-        };
-        if let Some(prev) = dead_prev {
-            prev.dead.store(true, Ordering::Relaxed);
-            let _ = prev
-                .writer
-                .lock()
-                .get_ref()
-                .shutdown(std::net::Shutdown::Both);
+        let mut map = self.holders.lock();
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(io::Error::other("front is closing"));
+        }
+        if let Some(existing) = map.get(&session_id)
+            && !existing.dead.load(Ordering::Relaxed)
+        {
+            return Ok(existing.clone());
         }
 
         let shared = self.clone();
         let reader_link = link.clone();
-        thread::spawn(move || {
-            let mut r = BufReader::new(read_stream);
+        thread::Builder::new().spawn(move || {
+            let mut r = BufReader::new(&reader_link.stream);
             while let Ok(Some(frame)) = read_frame(&mut r) {
                 let decoded = match HolderReply::decode(frame.tag, &frame.body) {
                     Ok(Some(msg)) => msg,
@@ -401,9 +392,7 @@ impl FrontShared {
                     _ => {}
                 }
             }
-            reader_link.dead.store(true, Ordering::Relaxed);
-            let mut pending = reader_link.pending.lock();
-            pending.clear();
+            reader_link.disconnect();
             let mut map = shared.holders.lock();
             if map
                 .get(&reader_link.session_id)
@@ -411,7 +400,12 @@ impl FrontShared {
             {
                 map.remove(&reader_link.session_id);
             }
-        });
+        })?;
+        let previous = map.insert(session_id, link.clone());
+        drop(map);
+        if let Some(prev) = previous {
+            prev.disconnect();
+        }
 
         if self.subscribed_mask.load(Ordering::Relaxed) != 0 {
             let _ = link.send_no_wait(HolderRequest::Subscribe { enabled: true });
@@ -428,6 +422,9 @@ impl FrontShared {
         };
         let mut live_ids = HashSet::new();
         for entry in entries.flatten() {
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("sock") {
                 continue;
@@ -462,12 +459,9 @@ impl FrontShared {
                         }
                     }
                 }
-                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
-                    if remove_if_dead_socket(&path) {
-                        live_ids.remove(&id);
-                    }
+                Err(_) => {
+                    live_ids.remove(&id);
                 }
-                Err(_) => {}
             }
         }
         self.known_sessions
@@ -476,7 +470,7 @@ impl FrontShared {
     }
 }
 
-/// Serve the client protocol over any bidirectional stream pair.
+/// Serve the client protocol over a stream pair. With `socket`, stdin is the TCP connection.
 pub fn serve_stream<R: Read, W: Write + Send + 'static>(
     state_dir: PathBuf,
     reader: R,
@@ -486,12 +480,25 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
     let _ = paths::ensure_state_dirs(&state_dir);
     let out = Arc::new(Outbox::default());
     let written = out.clone();
+    let every = ping_interval();
+    let socket = if socket {
+        let tcp = TcpStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+        // Even a peer that writes (or a legacy client) can stop reading.
+        tcp.set_write_timeout(Some(every.saturating_mul(3)))?;
+        Some(Arc::new(tcp))
+    } else {
+        None
+    };
+    let writer_socket = socket.clone();
 
     let writer_handle = thread::spawn(move || {
         let mut w = BufWriter::new(writer);
         while let Some((req_id, reply)) = written.next() {
             let (tag, body) = reply.encode();
             if write_frame(&mut w, tag, req_id, &body).is_err() {
+                if let Some(tcp) = &writer_socket {
+                    let _ = tcp.shutdown(Shutdown::Both);
+                }
                 break;
             }
         }
@@ -505,7 +512,7 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
         out: out.clone(),
         peer: Arc::new(Peer {
             heard: Mutex::new(Instant::now()),
-            minor: AtomicU64::new(0),
+            minor: Mutex::new(None),
         }),
         holders: Mutex::new(HashMap::new()),
         subscribed_mask: AtomicU64::new(0),
@@ -517,13 +524,27 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
     let watcher_shared = shared.clone();
     let watcher_handle = thread::spawn(move || watch_sessions_dir(watcher_shared));
 
-    if socket {
+    let network = socket.is_some();
+    if let Some(socket) = socket {
         let shared = shared.clone();
-        thread::spawn(move || watch_peer(shared));
+        thread::spawn(move || watch_peer(shared, socket, every));
     }
 
     let mut r = BufReader::new(Heard(reader, shared.peer.clone()));
-    while let Ok(Some(frame)) = read_frame(&mut r) {
+    let mut need_hello = network;
+    loop {
+        let limit = if need_hello { 4096 } else { crate::proto::MAX_FRAME };
+        let Ok(Some((mut frame, size))) = crate::proto::read_frame_header(&mut r, limit) else {
+            break;
+        };
+        match read_request_body(&mut r, &mut frame, size) {
+            Ok(Some(id)) => {
+                shared.streams.excess(id);
+                continue;
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
         let req = match ClientRequest::decode(frame.tag, &frame.body) {
             Ok(Some(req)) => req,
             Ok(None) => {
@@ -535,6 +556,27 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
                 continue;
             }
         };
+        if network {
+            match &req {
+                ClientRequest::Hello { major, .. } if need_hello && *major == PROTOCOL_MAJOR => {
+                    need_hello = false;
+                }
+                ClientRequest::Hello { .. } => {
+                    shared.send_stdio_only(frame.req_id, ClientReply::Failed("invalid Hello".into()));
+                    continue;
+                }
+                _ if need_hello => {
+                    shared.send_stdio_only(frame.req_id, ClientReply::Failed("expected Hello".into()));
+                    continue;
+                }
+                // UDP roaming belongs to the SSH transport. Keep listen tied to this TCP peer.
+                ClientRequest::OpenUdp { .. } => {
+                    shared.send_stdio_only(frame.req_id, ClientReply::Failed(UNKNOWN_REQUEST.into()));
+                    continue;
+                }
+                _ => {}
+            }
+        }
         if let Some(req) = handle_stream_request(&shared, frame.req_id, req) {
             handle_client_request(&shared, frame.req_id, req);
         }
@@ -559,17 +601,50 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
 
     shared.stop.store(true, Ordering::Relaxed);
     // Ends the reader thread of each attached session.
-    for link in shared.holders.lock().values() {
-        let _ = link
-            .writer
-            .lock()
-            .get_ref()
-            .shutdown(std::net::Shutdown::Both);
+    let links = std::mem::take(&mut *shared.holders.lock());
+    for link in links.into_values() {
+        link.disconnect();
     }
     out.close();
     let _ = watcher_handle.join();
     let _ = writer_handle.join();
     Ok(())
+}
+
+/// Return the stream ID on excess data. Discard the rest without allocating a frame
+/// larger than the receive window. Trailing fields on a valid request are still allowed.
+fn read_request_body(
+    r: &mut impl Read,
+    frame: &mut crate::proto::RawFrame,
+    size: usize,
+) -> io::Result<Option<u32>> {
+    let mut keep = size;
+    let mut prefix = 0;
+    let mut excess = None;
+    if frame.tag == 21 && size >= 8 {
+        frame.body.resize(8, 0);
+        r.read_exact(&mut frame.body)?;
+        prefix = 8;
+        let len = u32::from_le_bytes(frame.body[4..8].try_into().unwrap());
+        if len as usize > size - 8 {
+            // Let the regular decoder return Failed for a truncated field.
+            keep = 8;
+        } else if len > crate::streams::WINDOW {
+            excess = Some(u32::from_le_bytes(frame.body[..4].try_into().unwrap()));
+            keep = 8;
+        } else {
+            keep = 8 + len as usize;
+        }
+    }
+    frame.body.resize(keep, 0);
+    r.read_exact(&mut frame.body[prefix..])?;
+    if keep < size {
+        let skip = (size - keep) as u64;
+        if io::copy(&mut r.take(skip), &mut io::sink())? != skip {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(excess)
 }
 
 /// The requests for streams, which need a transport that loses nothing: not UDP. Returns any
@@ -597,7 +672,6 @@ fn handle_stream_request(
 fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequest) {
     match req {
         ClientRequest::Hello { major, minor } => {
-            shared.peer.minor.store(minor.into(), Ordering::Relaxed);
             if major != PROTOCOL_MAJOR {
                 shared.send_client(
                     req_id,
@@ -607,6 +681,7 @@ fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequ
                 );
                 return;
             }
+            *shared.peer.minor.lock() = Some(minor);
             shared.send_client(
                 req_id,
                 ClientReply::Hello {
@@ -922,6 +997,7 @@ fn open_udp_transport(
     let socket = UdpSocket::bind(SocketAddr::new(ip, 0))?;
     let port = socket.local_addr()?.port();
     socket.set_read_timeout(Some(Duration::from_millis(150)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(2)))?;
     let key = crypto::random_key()?;
 
     let rx_socket = socket.try_clone()?;
@@ -930,7 +1006,12 @@ fn open_udp_transport(
         peer: Mutex::new(None),
         last_rx: Mutex::new(Instant::now()),
     });
-    *shared.udp.lock() = Some(udp_state.clone());
+    let mut transport = shared.udp.lock();
+    if transport.is_some() {
+        return Err(io::Error::other("UDP already open"));
+    }
+    *transport = Some(udp_state.clone());
+    drop(transport);
 
     let rx_shared = shared.clone();
     thread::spawn(move || {
@@ -1044,6 +1125,7 @@ fn watch_sessions_dir(shared: Arc<FrontShared>) {
 /// Convenience helper for one-shot holder RPC calls from the CLI.
 pub fn call_holder(path: &Path, req: HolderRequest) -> io::Result<HolderReply> {
     let (stream, _) = holder::connect_holder(path)?;
+    stream.set_read_timeout(Some(holder::HOLDER_TIMEOUT))?;
     let mut w = BufWriter::new(stream.try_clone()?);
     let (tag, body) = req.encode();
     write_frame(&mut w, tag, 2, &body)?;
@@ -1107,5 +1189,49 @@ impl FrontClient {
                 return Ok(reply);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_stream_data_is_discarded_without_losing_framing() {
+        let data = vec![1; crate::streams::WINDOW as usize + 1];
+        let (tag, body) = ClientRequest::StreamData { stream: 7, data }.encode();
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, tag, 1, &body).unwrap();
+        write_frame(&mut bytes, 3, 2, &[]).unwrap();
+        let mut r = bytes.as_slice();
+        let (mut frame, size) = crate::proto::read_frame_header(&mut r, crate::proto::MAX_FRAME)
+            .unwrap().unwrap();
+        assert_eq!(read_request_body(&mut r, &mut frame, size).unwrap(), Some(7));
+        assert_eq!(frame.body.len(), 8);
+        assert_eq!(read_frame(&mut r).unwrap().unwrap().req_id, 2);
+    }
+
+    #[test]
+    fn disconnect_wakes_pending_calls_without_the_writer_lock() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let link = Arc::new(HolderLink {
+            session_id: "old".into(),
+            stream: stream.try_clone().unwrap(),
+            writer: Mutex::new(BufWriter::new(stream)),
+            next_req: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
+            dead: AtomicBool::new(false),
+        });
+        let (tx, rx) = mpsc::channel();
+        link.pending.lock().insert(1, tx);
+        let writer = link.writer.lock();
+        let other = link.clone();
+        let worker = thread::spawn(move || other.disconnect());
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        drop(writer);
+        assert!(matches!(result, Err(mpsc::RecvTimeoutError::Disconnected)));
+        worker.join().unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert!(link.call(HolderRequest::Info).is_err());
     }
 }

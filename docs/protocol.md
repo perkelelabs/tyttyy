@@ -33,6 +33,9 @@ Maximum frame payload is `64 MiB`.
 
 A holder says the version of the program that started it. A front must work with each older holder
 of the same major version, because an update leaves the running holders as they are.
+Discovery skips unreachable holders and never removes their sockets. A holder refuses to
+overwrite an existing session socket. A failed transfer of the PTY master resumes the reader
+in the original holder. A successful send still requires the receiving process to keep the fd.
 
 ## Holder protocol (Unix socket, one session)
 
@@ -135,13 +138,19 @@ A client can open streams inside its connection. `OpenPort` connects to a TCP po
 else `::1`, of the machine, for example for the web server of a program in a session.
 
 - The client chooses the number of the stream. It can use a number again when both sides ended it.
-- The reply is `Opened` or `Failed`. `window` is how many bytes the client can send at first,
+- Wait for `Opened` before sending data. A cancelled pending open receives `Failed`. `window` is how many bytes the client can send at first,
   and `window` in the request is the same for the front.
 - **Flow control:** each side sends only what the other one allowed, and `StreamCredit` allows more
   after the data was used. A front ends a stream that got more than it allowed (256 KiB).
+  The receiver discards oversized data without buffering it. Empty data consumes no space. Bytes drained locally do not replenish credit until the
+  writer takes a grant for transmission. EOF needs no credit, including at a window boundary.
+- Each connection permits up to 256 streams including workers still connecting or draining.
+  Port writes time out after 60 seconds without progress. The front orders stream replies in
+  one queue across ID reuse. It discards pending messages on cancellation.
 - **Terminals first:** the front writes what is for a terminal before the data of streams, at most 16 KiB
   in one frame. What is already on the way is the sum of the windows, so a client keeps that
-  small: `pytty` allows 256 KiB for a stream and about 512 KiB for all.
+  small. The stream queue holds up to 256 KiB, the terminal queue 8 MiB or one larger reply.
+  Both have a 4096 message cap. A waiting stream gets a turn after 32 terminal replies.
 - `StreamEnd` without an error: that side sends nothing more, the other one still can. With an error the
   whole stream is over.
 - Streams need a transport that loses nothing. Over UDP the reply is `Failed("unknown request")`. They end
@@ -150,13 +159,17 @@ else `::1`, of the machine, for example for the web server of a program in a ses
 ## Network sockets
 
 `tyttyy listen` ([setup](listen.md)) speaks the same protocol on a TCP connection, which can be gone without
-an end. The front sends `Ping` every 20 seconds to a client of version 1.3 or later, and the client answers
-with `Pong`. The front ends a connection when nothing at all came for 60 seconds, and a client can do
-the same.
+an end. The first valid `Hello` must arrive within 60 seconds. Until then the maximum frame
+payload is 4096 bytes and no other operation can run. A second `Hello` fails.
+The front sends `Ping` every 20 seconds to clients of version 1.3 or later and the client
+answers with `Pong`. After 60 seconds without incoming bytes the front closes that connection.
+Legacy clients (1.0 through 1.2) have no ping or idle read timeout. All socket writes have a
+60 second timeout without progress. The TCP listener rejects `OpenUdp`. UDP roaming is for
+the stdio transport only.
 
 ## UDP transport (Phase 6)
 
-After `Hello`, a client may send `OpenUdp { bind_ip }`. The front binds an ephemeral UDP
+After `Hello` on stdio, a client may send `OpenUdp { bind_ip }`. The front binds an ephemeral UDP
 port, generates a 256-bit key kept in memory only, and replies with `UdpReady { port, key }`
 over stdio. Datagrams are authenticated and encrypted with RFC 8439 ChaCha20-Poly1305:
 
@@ -170,5 +183,5 @@ body = ChaCha20-Poly1305(key, [dir, 0, 0, 0] || nonce_le, header, payload)
 8-byte fragment header (`msg_id: u32 LE | frag_idx: u16 LE | frag_count: u16 LE`) and
 are reassembled per channel so heavy traffic on one session does not stall another.
 Any valid authenticated datagram updates the front's peer address, allowing seamless
-roaming without a new ssh connection.
-
+roaming without a new ssh connection. The CLI does not repeat Spawn, Kill or Forget on
+a lost UDP reply. Check session state after a timeout because the operation may have succeeded.

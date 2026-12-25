@@ -45,18 +45,29 @@ pub fn devices_file() -> Option<PathBuf> {
 /// replaces the file: then it is the new one at the same place.
 pub fn own_exe() -> io::Result<PathBuf> {
     let exe = env::current_exe()?;
-    if exe.exists() {
-        return Ok(exe);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        use std::os::unix::fs::MetadataExt;
+
+        let running = PathBuf::from("/proc/self/exe");
+        if let Some(original) = exe.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+            // The kernel appends this suffix after replacement. An unrelated executable
+            // can also exist at the literal suffixed path.
+            if let Ok(file) = exe.metadata() {
+                let current = running.metadata()?;
+                if file.dev() == current.dev() && file.ino() == current.ino() {
+                    return Ok(exe);
+                }
+            }
+            let new = PathBuf::from(std::ffi::OsString::from_vec(original.to_vec()));
+            return Ok(if new.exists() { new } else { running });
+        }
+        if !exe.exists() {
+            return Ok(running);
+        }
     }
-    let new = exe
-        .to_str()
-        .and_then(|path| path.strip_suffix(" (deleted)"));
-    Ok(match new.map(PathBuf::from).filter(|path| path.exists()) {
-        Some(new) => new,
-        // Without a name, the kernel still has the file.
-        None if cfg!(target_os = "linux") => PathBuf::from("/proc/self/exe"),
-        None => exe,
-    })
+    Ok(exe)
 }
 
 pub fn sessions_dir(state_dir: &Path) -> PathBuf {

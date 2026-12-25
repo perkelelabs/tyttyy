@@ -1,9 +1,11 @@
 //! Which devices of the owner get in: a file with one device in each line, that `pytty` reads
 //! too.
 
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+
+const MAX_LIST: u64 = 256 << 10;
 
 /// A device as Tailscale knows it, not as it calls itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -14,75 +16,64 @@ pub struct Device {
     pub id: String,
     /// `None`: a device with tags has no user.
     pub login: Option<String>,
+    pub user_id: u64,
 }
 
 pub struct Devices {
     /// The entries of the command line.
     fixed: Vec<String>,
     file: Option<PathBuf>,
-    /// There is a list, also when its file is missing: then nobody gets in. Else an editor
-    /// that writes the file again, or a wrong path, would let in all devices.
-    listed: AtomicBool,
 }
 
 impl Devices {
-    /// `named`: the file of the command line, which must exist. `usual`: the one that counts
-    /// when it exists.
     pub fn new(fixed: Vec<String>, named: Option<PathBuf>, usual: Option<PathBuf>) -> Self {
-        Self {
-            listed: AtomicBool::new(!fixed.is_empty() || named.is_some()),
-            file: named.or(usual),
-            fixed,
-        }
+        Self { file: named.or(usual), fixed }
     }
 
-    /// The entries of now. `None`: there is no list, so each device of the owner gets in.
-    fn entries(&self) -> io::Result<Option<Vec<String>>> {
-        let mut all = self.fixed.clone();
-        if let Some(file) = &self.file {
-            match std::fs::read_to_string(file) {
-                Ok(text) => {
-                    self.listed.store(true, Ordering::Relaxed);
-                    all.extend(parse(&text));
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    // A link to a file that is gone was meant as a list.
-                    self.listed.fetch_or(file.is_symlink(), Ordering::Relaxed);
-                    if self.fixed.is_empty() && self.listed.load(Ordering::Relaxed) {
-                        let why = format!("the list {} is missing", file.display());
-                        return Err(io::Error::other(why));
-                    }
-                }
-                Err(err) => {
-                    let why = format!("cannot read the list {}: {err}", file.display());
-                    return Err(io::Error::other(why));
-                }
-            }
+    fn entries(&self) -> io::Result<Vec<String>> {
+        let path = self.file.as_ref().ok_or_else(|| io::Error::other("no devices file path"))?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("expected a regular devices file"));
         }
-        Ok(self.listed.load(Ordering::Relaxed).then_some(all))
+        let mut text = String::new();
+        if file.take(MAX_LIST + 1).read_to_string(&mut text)? > MAX_LIST as usize {
+            return Err(io::Error::other("devices file too large"));
+        }
+        let mut all = self.fixed.clone();
+        all.extend(parse(&text));
+        if !all.iter().all(|entry| valid_entry(entry)) {
+            return Err(io::Error::other("invalid devices entry"));
+        }
+        Ok(all)
     }
 
     pub fn check(&self, device: &Device) -> io::Result<()> {
-        match self.entries()? {
-            Some(entries) if !entries.iter().any(|entry| matches(entry, device)) => {
-                Err(io::Error::other("it is not in the list of devices"))
-            }
-            _ => Ok(()),
+        if self.entries()?.iter().any(|entry| matches(entry, device)) {
+            Ok(())
+        } else {
+            Err(io::Error::other("it is not in the list of devices"))
         }
     }
 
-    /// For the log at the start.
     pub fn describe(&self) -> String {
-        match (self.entries(), &self.file) {
-            (Ok(Some(entries)), _) => format!("only the devices of the list: {}", entries.len()),
-            (Ok(None), Some(file)) => format!(
-                "ALL devices of the owner, because there is no list in {}",
-                file.display()
-            ),
-            (Ok(None), None) => "ALL devices of the owner, because there is no list".into(),
-            (Err(err), _) => format!("nobody: {err}"),
+        match self.entries() {
+            Ok(entries) => format!("only the devices of the list: {}", entries.len()),
+            Err(err) => format!("nobody: {err}"),
         }
     }
+}
+
+pub(crate) fn valid_entry(entry: &str) -> bool {
+    let entry = entry.strip_suffix('.').unwrap_or(entry);
+    entry.len() <= 253 && entry.split('.').all(|part| {
+        !part.is_empty() && part.len() <= 63
+            && !part.starts_with('-') && !part.ends_with('-')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 /// One device in each line. A `#` starts a comment.
@@ -96,6 +87,11 @@ fn parse(text: &str) -> impl Iterator<Item = String> {
 
 /// An entry is the id, the full name, or the name without the tailnet.
 fn matches(entry: &str, device: &Device) -> bool {
+    // A DNS label that looks like a stable ID cannot stand in for that ID.
+    let lower = entry.trim_end_matches('.').to_ascii_lowercase();
+    if lower.starts_with('n') && lower.ends_with("cntrl") {
+        return entry == device.id;
+    }
     let name = device.name.trim_end_matches('.');
     let entry = entry.trim_end_matches('.');
     if entry.is_empty() {
@@ -114,6 +110,7 @@ mod tests {
             name: name.into(),
             id: id.into(),
             login: None,
+            user_id: 0,
         }
     }
 
@@ -140,6 +137,8 @@ mod tests {
         ] {
             assert!(!matches(entry, &phone), "{entry}");
         }
+        let impostor = device("nabc1cntrl.tail1.ts.net.", "nOtherCNTRL");
+        assert!(!matches("nAbc1CNTRL", &impostor));
         // An answer without a name or an id matches nothing.
         for entry in ["", ".", "phone"] {
             assert!(!matches(entry, &device("", "")), "{entry:?}");
@@ -165,9 +164,16 @@ mod tests {
         let named = Devices::new(Vec::new(), Some(file.clone()), None);
         assert_eq!(gets_in(&named), [false, false], "a wrong path");
         let fixed = Devices::new(vec!["n2".into()], None, Some(file.clone()));
-        assert_eq!(gets_in(&fixed), [false, true]);
+        assert_eq!(gets_in(&fixed), [false, false]);
         let usual = Devices::new(Vec::new(), None, Some(file.clone()));
-        assert_eq!(gets_in(&usual), [true, true]);
+        assert_eq!(gets_in(&usual), [false, false]);
+        assert_eq!(gets_in(&Devices::new(vec![], None, None)), [false, false]);
+        let both = Devices::new(vec!["n2".into()], Some(file.clone()), None);
+        assert_eq!(gets_in(&both), [false, false]);
+        std::fs::write(&file, "phone\nbad entry").unwrap();
+        assert_eq!(gets_in(&both), [false, false]);
+        std::fs::write(&file, "phone\n".repeat(MAX_LIST as usize / 6 + 1)).unwrap();
+        assert_eq!(gets_in(&both), [false, false]);
 
         std::fs::write(&file, "phone\n").unwrap();
         assert_eq!(gets_in(&named), [true, false]);
