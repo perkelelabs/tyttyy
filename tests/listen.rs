@@ -389,6 +389,48 @@ fn a_list_lets_in_only_its_devices() {
 }
 
 #[test]
+fn a_device_that_leaves_the_list_loses_its_connections() {
+    let dir = Dir::new();
+    let socket = fake_tailscaled(&dir.0, "null");
+    let args = ["--tailscaled", socket.to_str().unwrap()];
+    let file = dir.0.join("tyttyy/devices");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let listener = Listener::start(Path::new(NEW), &dir.0, &args);
+    let (stays, leaves) = (Client::new(listener.device(1)), listener.device(5));
+    let client = Client::new(leaves.try_clone().unwrap());
+    let session = client.spawn("cat");
+    client.attach(&session);
+    client.type_line(&session, 1, "before");
+    // A stream to a port ends with it, and nothing goes on over UDP.
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    client.open_port(1, 1 << 18, server.local_addr().unwrap().port());
+    let (mut port, _) = server.accept().unwrap();
+    port.set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let udp = client.call(ClientRequest::OpenUdp { bind_ip: None });
+    assert!(matches!(udp, ClientReply::Failed(_)), "{udp:?}");
+
+    // The first list comes when both are connected, and the listener is gone.
+    drop(listener);
+    std::fs::write(&file, "n1CNTRL\n").unwrap();
+    let started = Instant::now();
+    assert!(matches!(port.read(&mut [0]), Ok(0) | Err(_)));
+    let _ = (&leaves).read_to_end(&mut Vec::new());
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(matches!(stays.call(ClientRequest::Sessions),
+        ClientReply::Sessions(list) if list.len() == 1 && list[0].id == session));
+    stays.attach(&session);
+    // The clients here have one key, so the numbers go on.
+    stays.type_line(&session, 2, "after");
+
+    std::fs::remove_file(&file).unwrap();
+    let started = Instant::now();
+    while let Ok(Some(_)) = stays.0.recv() {}
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(front::list_sessions(&dir.0).unwrap().len(), 1);
+}
+
+#[test]
 fn a_silent_stranger_does_not_stay() {
     let dir = Dir::new();
     let socket = fake_tailscaled(&dir.0, "null");

@@ -1,9 +1,12 @@
 //! Which devices of the owner get in: a file with one device in each line, that `pytty` reads
 //! too.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 /// A device as Tailscale knows it, not as it calls itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -20,6 +23,8 @@ pub struct Devices {
     /// The entries of the command line.
     fixed: Vec<String>,
     file: Option<PathBuf>,
+    /// The file is the one of the command line.
+    is_named: bool,
     /// There is a list, also when its file is missing: then nobody gets in. Else an editor
     /// that writes the file again, or a wrong path, would let in all devices.
     listed: AtomicBool,
@@ -31,6 +36,7 @@ impl Devices {
     pub fn new(fixed: Vec<String>, named: Option<PathBuf>, usual: Option<PathBuf>) -> Self {
         Self {
             listed: AtomicBool::new(!fixed.is_empty() || named.is_some()),
+            is_named: named.is_some(),
             file: named.or(usual),
             fixed,
         }
@@ -69,6 +75,25 @@ impl Devices {
             }
             _ => Ok(()),
         }
+    }
+
+    /// The same for a device that is connected. It asks again after a second before it says no,
+    /// because an editor can be writing the file.
+    pub fn check_again(&self, device: &Device) -> io::Result<()> {
+        self.check(device).or_else(|_| {
+            thread::sleep(Duration::from_secs(1));
+            self.check(device)
+        })
+    }
+
+    /// The options that give the same list to another process.
+    pub fn options(&self) -> Vec<OsString> {
+        let fixed = self.fixed.iter().map(OsString::from);
+        let mut all: Vec<_> = fixed.flat_map(|entry| ["--device".into(), entry]).collect();
+        if let Some(file) = self.file.as_ref().filter(|_| self.is_named) {
+            all.extend(["--devices".into(), file.into()]);
+        }
+        all
     }
 
     /// For the log at the start.

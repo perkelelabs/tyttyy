@@ -156,7 +156,7 @@ the same.
 
 ## UDP transport (Phase 6)
 
-After `Hello`, a client may send `OpenUdp { bind_ip }`. The front binds an ephemeral UDP
+After `Hello`, a client may send `OpenUdp { bind_ip }` (`tyttyy listen` refuses it). The front binds an ephemeral UDP
 port, generates a 256-bit key kept in memory only, and replies with `UdpReady { port, key }`
 over stdio. Datagrams are authenticated and encrypted with RFC 8439 ChaCha20-Poly1305:
 

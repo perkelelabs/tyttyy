@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use crate::crypto;
+use crate::devices::{Device, Devices};
 use crate::holder;
 use crate::outbox::Outbox;
 use crate::paths;
@@ -88,6 +89,29 @@ pub fn run_serve(state_dir: PathBuf, socket: bool) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     serve_stream(state_dir, stdin.lock(), stdout, socket)
+}
+
+/// How often an open connection looks at the list of devices.
+const DEVICE_CHECK: Duration = Duration::from_secs(5);
+
+/// Ends this process when the device at the other end leaves the list. The whole process: that
+/// ends each stream too, and not the sessions. The listener can be gone by then.
+pub fn watch_device(devices: Devices, device: Device) {
+    thread::spawn(move || {
+        loop {
+            if let Err(why) = devices.check_again(&device) {
+                let name = device.name.trim_end_matches('.');
+                // The log can be gone with the listener: not a panic.
+                let _ = writeln!(
+                    io::stderr(),
+                    "tyttyy: closed the connection of {name} (id {}): {why}",
+                    device.id
+                );
+                std::process::exit(0);
+            }
+            thread::sleep(DEVICE_CHECK);
+        }
+    });
 }
 
 /// The time between two pings of a network connection. No answer to three of them is its end.
@@ -206,6 +230,8 @@ struct FrontShared {
     out: Arc<Outbox>,
     streams: Arc<Streams>,
     peer: Arc<Peer>,
+    /// The client is at the other end of a network connection.
+    socket: bool,
     holders: Mutex<HashMap<String, Arc<HolderLink>>>,
     subscribed_mask: AtomicU64,
     known_sessions: Mutex<HashSet<String>>,
@@ -507,6 +533,7 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
             heard: Mutex::new(Instant::now()),
             minor: AtomicU64::new(0),
         }),
+        socket,
         holders: Mutex::new(HashMap::new()),
         subscribed_mask: AtomicU64::new(0),
         known_sessions: Mutex::new(HashSet::new()),
@@ -860,6 +887,10 @@ fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequ
             },
             Err(msg) => shared.send_client(req_id, ClientReply::Failed(msg)),
         },
+        // It would go on after the end of the connection, around the check of the device.
+        ClientRequest::OpenUdp { .. } if shared.socket => {
+            shared.send_stdio_only(req_id, ClientReply::Failed("no UDP here".into()));
+        }
         ClientRequest::OpenUdp { bind_ip } => {
             match open_udp_transport(shared, bind_ip.as_deref()) {
                 Ok((port, key)) => {

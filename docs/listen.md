@@ -65,11 +65,15 @@ An entry is what Tailscale says about the device, never the host name that it re
 refused, so you can connect once and copy the id.
 
 - `pytty` reads the same file for its own ports. One list for the machine is enough.
-- The file is read again for each new connection, so no restart is necessary. A connection that is open
-  stays open when its device leaves the list.
+- The file is read again for each new connection, and every 5 seconds for each open one, so no restart is
+  necessary. A device that leaves the list loses its connections within about 6 seconds, also those from
+  before a restart of the listener. Its sessions and what it started go on: look at them with
+  `tyttyy list`.
 - Without the file, all devices of the owner get in, and the log says so at the start. An empty file lets
   in nobody. A file that cannot be read, or that goes away while the listener runs, lets in nobody
-  too.
+  too, and ends the open connections. A file that is gone for less than a second does nothing, because some
+  editors write it that way.
+- There is no UDP transport through the listener: it would go on without the connection.
 - The list never lets in a device of another user or one with tags.
 
 On macOS the listener cannot know the local sender: do not use it on a Mac that has users you do not

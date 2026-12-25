@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use rustix::termios::{self, LocalModes, OptionalActions, Termios};
 
+use crate::devices::{Device, Devices};
 use crate::front;
 use crate::holder::{self, AdoptConfig, HolderConfig};
 use crate::listen;
@@ -364,8 +365,25 @@ fn cmd_serve(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<
         return crate::remote_cli::run_bridge_stdio(h, opts.allow_udp, opts.verbose);
     }
     let dir = paths::state_dir().map_err(|e| e.to_string())?;
-    // `tyttyy listen` gives the connection as stdin and stdout.
-    let socket = args.iter().any(|arg| arg == "--socket");
+    // `tyttyy listen` gives the connection as stdin and stdout, and says whose it is.
+    let (mut socket, mut peer) = (false, None);
+    let (mut listed, mut file) = (Vec::new(), None);
+    let mut args = args.into_iter();
+    while let Some(flag) = args.next() {
+        let mut value = || args.next().ok_or(format!("missing value for {flag}"));
+        match flag.as_str() {
+            "--socket" => socket = true,
+            "--peer-name" => peer.get_or_insert_with(Device::default).name = value()?,
+            "--peer-id" => peer.get_or_insert_with(Device::default).id = value()?,
+            "--device" => listed.push(value()?),
+            "--devices" => file = Some(value()?.into()),
+            _ => {}
+        }
+    }
+    if let Some(device) = peer {
+        let devices = Devices::new(listed, file, paths::devices_file());
+        front::watch_device(devices, device);
+    }
     front::run_serve(dir, socket).map_err(|e| e.to_string())
 }
 

@@ -2,6 +2,7 @@
 //! tailnet. `tailscale serve` brings the connections with a PROXY protocol header, and Tailscale
 //! tells whose device that is. Each connection that gets in has a `tyttyy serve` of its own.
 
+use std::ffi::OsString;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
@@ -12,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::devices::Devices;
+use crate::devices::{Device, Devices};
 use crate::paths;
 use crate::tailscale::Tailscale;
 
@@ -98,18 +99,20 @@ pub fn run(config: Config) -> io::Result<()> {
         };
         let (guard, known) = (guard.clone(), known.clone());
         let handle = move || {
-            if let Some(guard) = &guard
-                && let Err(err) = guard.admit(&stream)
-            {
-                eprintln!("tyttyy: refused a connection: {err}");
-                return;
-            }
+            let options = match guard.as_ref().map(|guard| guard.admit(&stream)) {
+                None => Vec::new(),
+                Some(Ok(options)) => options,
+                Some(Err(err)) => {
+                    eprintln!("tyttyy: refused a connection: {err}");
+                    return;
+                }
+            };
             drop(ticket);
             let Some(_ticket) = known.enter(MAX_CONNECTIONS) else {
                 eprintln!("tyttyy: too many connections");
                 return;
             };
-            if let Err(err) = serve(stream) {
+            if let Err(err) = serve(stream, options) {
                 eprintln!("tyttyy: {err}");
             }
         };
@@ -160,7 +163,8 @@ impl Drop for Ticket {
 }
 
 impl Guard {
-    fn admit(&self, stream: &TcpStream) -> io::Result<()> {
+    /// The options for the server of the connection, which goes on with the check of the device.
+    fn admit(&self, stream: &TcpStream) -> io::Result<Vec<OsString>> {
         #[cfg(target_os = "linux")]
         self.check_sender(stream)?;
         let address = read_header(&mut Deadline(stream, Instant::now() + HEADER_WAIT))?;
@@ -174,7 +178,17 @@ impl Guard {
         checked.map_err(|why| {
             let name = device.name.trim_end_matches('.');
             io::Error::other(format!("{name} (id {}, {address}): {why}", device.id))
-        })
+        })?;
+        let Device { name, id, .. } = device;
+        let mut options: Vec<OsString> = [
+            "--peer-name".into(),
+            name.into(),
+            "--peer-id".into(),
+            id.into(),
+        ]
+        .into();
+        options.extend(self.devices.options());
+        Ok(options)
     }
 
     /// Another user of this machine can connect too and write any header. So the connection must
@@ -267,12 +281,13 @@ fn read_header(from: &mut impl Read) -> io::Result<SocketAddr> {
 /// Runs `tyttyy serve` for the connection until it ends. A process of its own, as for each
 /// client: a failure ends one connection, an update of the program counts for the next one, and
 /// a restart of this listener ends none.
-fn serve(stream: TcpStream) -> io::Result<()> {
+fn serve(stream: TcpStream, options: Vec<OsString>) -> io::Result<()> {
     stream.set_read_timeout(None)?;
     stream.set_nodelay(true)?;
     let input = OwnedFd::from(stream.try_clone()?);
     let mut child = Command::new(paths::own_exe()?)
         .args(["serve", "--socket"])
+        .args(options)
         .stdin(input)
         .stdout(OwnedFd::from(stream))
         .spawn()?;
