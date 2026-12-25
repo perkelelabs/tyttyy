@@ -3,7 +3,7 @@
 `tyttyy listen` lets the other devices of the same [Tailscale](https://tailscale.com) user use the sessions
 of this machine, without ssh. `pytty` connects with the transport `["tcp", "<machine>:9092"]`.
 
-## Setup on Linux
+## Setup
 
 1. Create `~/.config/tyttyy/devices` (or `$XDG_CONFIG_HOME/tyttyy/devices`) in a directory
    only you can change. List one device per line. Prefer stable IDs.
@@ -14,7 +14,11 @@ of this machine, without ssh. `pytty` connects with the transport `["tcp", "<mac
    laptop
    ```
 
-2. Start the listener. With systemd, as a user:
+2. Run `tyttyy listen`. **On macOS, connections from other local users cannot be distinguished.**
+   Anyone on the Mac can supply a false PROXY header for a listed device. Use the listener
+   only if you trust every local user.
+
+   On Linux you can run it as a systemd user service:
 
    ```sh
    cp contrib/systemd/tyttyy-listen.service ~/.config/systemd/user/
@@ -30,7 +34,9 @@ of this machine, without ssh. `pytty` connects with the transport `["tcp", "<mac
    ```
 
 Restart the listener after replacing the executable, especially for access policy updates.
-A running listener still applies its original policy and existing connections stay open.
+A running listener still applies its original policy. Each open connection keeps its
+original list path and command-line entries. Fronts predating list monitoring cannot
+enforce removals until the client reconnects.
 New fronts and holders use the replacement executable. Existing holders keep their PTYs.
 Do not restart holders or remove their sockets during an upgrade.
 
@@ -39,21 +45,26 @@ systemd scope of its own, such as all of them in a container.
 
 ## Who gets in
 
-The listener is on `127.0.0.1` only. Each connection starts with a PROXY protocol v2 header, in which
+The listener is on `127.0.0.1` only. By default, each connection starts with a PROXY protocol v2 header, in which
 `tailscale serve` says the address of the other device. The listener asks `tailscaled` whose device
 that is. The connection closes without a reason when
 
 - there is no header within 5 seconds, or it is not one of a TCP connection
 - the device is not of the owner, or it has tags (then it has no user)
 - the list is unavailable or invalid, or the device is absent from the combined list
-- LocalAPI fails, returns an inconsistent identity, or takes over 5 seconds for the checks
-- the local sender disappears, changes or cannot be verified
+- Tailscale fails, returns an inconsistent identity or takes over 5 seconds for the checks
+- the local sender disconnects during the check
+- on Linux, the sender changes or cannot be verified
 
-The local proxy and the LocalAPI socket peer must run as root or as the listener user.
-Those local accounts are trusted. They can supply a header themselves and already have
-access to the sessions. Protect the socket path and do not forward the listener through
-another local proxy. Linux must expose the established reverse connection in
-`/proc/self/net/tcp`. Other platforms refuse to start the listener.
+The LocalAPI socket peer must run as root or as the listener user. On Linux the same
+restriction applies to the TCP proxy. The listener checks the established reverse socket
+in `/proc/self/net/tcp` and rejects the kernel's overflow UID. Protect the socket path
+and do not forward the listener through another local proxy.
+
+On macOS, if no socket is configured or found, the listener runs the program in
+`/Applications/Tailscale.app` for `whois` and `status`. Both calls share the 5 second
+deadline, including process exit. Each answer is limited to 4 MiB. The listener checks
+the header, device, owner, list and connection state on both platforms.
 
 The listener checks the local Tailscale account again for each connection. A change of
 account or a switch to or from a tagged host requires a restart. For an untagged host
@@ -79,11 +90,15 @@ An entry is what Tailscale says about the device, never the host name that it re
 refused, so you can connect once and copy the id.
 
 - `pytty` reads the same file for its own ports. One list for the machine is enough.
-- The file is read again for each new connection, so no restart is necessary. A connection that is open
-  stays open when its device leaves the list.
+- The file is read again for each new connection, and every 5 seconds for each open one, so no restart is
+  necessary. A device that leaves the list loses its connections within about 6 seconds, also those from
+  before a restart of the listener. Its sessions and what it started go on: look at them with
+  `tyttyy list`.
 - The file must be a readable regular UTF-8 file of at most 256 KiB. Replace it atomically.
   An invalid entry, missing file or read error denies everyone, including command-line entries.
-  An empty file grants no access of its own.
+  An empty file grants no access of its own. Open connections get one retry after a second
+  in case an editor is replacing the file.
+- There is no UDP transport through the listener: it would go on without the connection.
 - The list never lets in a device of another user or one with tags.
 
 ## Options
@@ -95,6 +110,11 @@ refused, so you can connect once and copy the id.
 | `--device` | none | A name or an id that gets in, in addition to the file. More than one is possible |
 | `--devices` | `~/.config/tyttyy/devices` | Another file with the list. It must exist, else nobody gets in. `pytty` does not read it |
 | `--tailscaled` | the usual places | The Unix socket of `tailscaled` |
+| `--no-identity-check` | off | For local tests only. Skips the PROXY header, Tailscale and device list. Incompatible with `--owner`, `--device` and `--devices` |
+
+**Never forward a test listener.** With `--no-identity-check`, anyone who can reach the
+loopback port can start a shell. The listener logs a warning. The protocol `Hello` and
+the prohibition on UDP still apply.
 
 The state directory is the one of the [other commands](../README.md#state-directory). A listener of
 another user, or with another `TYTTYY_STATE_DIR`, shows other sessions.

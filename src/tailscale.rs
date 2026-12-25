@@ -31,31 +31,36 @@ impl Tailscale {
     }
 
     #[cfg(target_os = "linux")]
-    fn connect(&self) -> io::Result<UnixStream> {
+    fn connect(socket: &std::path::Path) -> io::Result<UnixStream> {
         use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 
-        let socket = self.socket.clone()
-            .or_else(|| SOCKETS.iter().map(PathBuf::from).find(|path| path.exists()))
-            .ok_or_else(|| io::Error::other("no tailscaled socket"))?;
         // A full Unix accept queue must not block an admission worker.
         let fd = net::socket_with(
             AddressFamily::UNIX, SocketType::STREAM,
             SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, None,
         )?;
-        net::connect(&fd, &SocketAddrUnix::new(socket.as_path())?)?;
+        net::connect(&fd, &SocketAddrUnix::new(socket)?)?;
         let stream = UnixStream::from(fd);
-        crate::listen::trusted_uid(net::sockopt::socket_peercred(&stream)?.uid.as_raw())?;
         stream.set_nonblocking(false)?;
         Ok(stream)
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn connect(&self) -> io::Result<UnixStream> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn connect(socket: &std::path::Path) -> io::Result<UnixStream> {
+        UnixStream::connect(socket)
     }
 
-    fn ask(&self, path: &str, deadline: Instant) -> io::Result<Json> {
-        let mut stream = self.connect()?;
+    fn ask(&self, path: &str, _command: &[&str], deadline: Instant) -> io::Result<Json> {
+        let socket = self.socket.clone()
+            .or_else(|| SOCKETS.iter().map(PathBuf::from).find(|path| path.exists()));
+        let Some(socket) = socket else {
+            #[cfg(target_os = "macos")]
+            return ask_app("/Applications/Tailscale.app/Contents/MacOS/Tailscale", _command, deadline);
+            #[cfg(not(target_os = "macos"))]
+            return Err(io::Error::other("no tailscaled socket"));
+        };
+        let mut stream = Self::connect(&socket)?;
+        crate::listen::trusted_uid(crate::paths::peer_uid(&stream)?)?;
         let head = format!(
             "GET /localapi/v0/{path} HTTP/1.0\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
         );
@@ -68,17 +73,21 @@ impl Tailscale {
             }
             request = &request[n..];
         }
-        read_response(&mut stream, deadline)
+        response(&read_answer(&mut stream, deadline)?)
     }
 
     pub fn own_login(&self, deadline: Instant) -> io::Result<Option<(u64, String)>> {
-        let status = self.ask("status?peers=false", deadline)?;
+        let status = self.ask("status?peers=false", &["status", "--json", "--peers=false"], deadline)?;
         owner(&status)
     }
 
     pub fn who_is(&self, address: SocketAddr, deadline: Instant) -> io::Result<Device> {
         let query = address.to_string().replace('[', "%5B").replace(']', "%5D");
-        let whois = self.ask(&format!("whois?addr={query}"), deadline)?;
+        let whois = self.ask(
+            &format!("whois?addr={query}"),
+            &["whois", "--json", &address.to_string()],
+            deadline,
+        )?;
         device(&whois, address)
     }
 
@@ -93,7 +102,44 @@ fn left(deadline: Instant) -> io::Result<Duration> {
         .ok_or_else(|| io::ErrorKind::TimedOut.into())
 }
 
-fn read_response(stream: &mut UnixStream, deadline: Instant) -> io::Result<Json> {
+// Use a socket pair so the same size limit and absolute deadline apply to the
+// app and LocalAPI, even if a descendant inherits stdout. Never buffer stderr.
+#[cfg(any(target_os = "macos", test))]
+fn ask_app(program: &str, args: &[&str], deadline: Instant) -> io::Result<Json> {
+    use std::os::fd::OwnedFd;
+    use std::process::{Command, Stdio};
+
+    left(deadline)?;
+    let (mut output, writer) = UnixStream::pair()?;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(OwnedFd::from(writer))
+        .stderr(Stdio::null())
+        .spawn()?;
+    let result = (|| {
+        let answer = read_answer(&mut output, deadline)?;
+        // Closing stdout does not imply that the program has exited.
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            std::thread::sleep(left(deadline)?.min(Duration::from_millis(10)));
+        };
+        left(deadline)?;
+        if !status.success() {
+            return Err(io::Error::other("Tailscale command failed"));
+        }
+        Json::parse(std::str::from_utf8(&answer).map_err(|_| invalid())?).ok_or_else(invalid)
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+fn read_answer(stream: &mut UnixStream, deadline: Instant) -> io::Result<Vec<u8>> {
     let mut answer = Vec::new();
     let mut buf = [0; 8192];
     loop {
@@ -101,7 +147,7 @@ fn read_response(stream: &mut UnixStream, deadline: Instant) -> io::Result<Json>
         let n = stream.read(&mut buf)?;
         left(deadline)?;
         if n == 0 {
-            return response(&answer);
+            return Ok(answer);
         }
         if answer.len() + n > MAX_ANSWER {
             return Err(invalid());
@@ -215,7 +261,7 @@ fn device(whois: &Json, address: SocketAddr) -> io::Result<Device> {
     Ok(Device { name: name.into(), id: id.into(), login, user_id })
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -237,14 +283,31 @@ mod tests {
     fn slow_and_oversized_replies_fail() {
         let (mut client, mut server) = UnixStream::pair().unwrap();
         server.write_all(b"HTTP/1.0 200 OK\r\n\r\n{}").unwrap();
-        assert!(read_response(&mut client, Instant::now()).is_err());
+        assert!(read_answer(&mut client, Instant::now()).is_err());
         let writer = std::thread::spawn(move || {
             let _ = server.write_all(&vec![b' '; MAX_ANSWER]);
         });
-        let err = read_response(&mut client, Tailscale::deadline()).unwrap_err();
+        let err = read_answer(&mut client, Tailscale::deadline()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         drop(client);
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn app_requires_bounded_output_and_a_successful_exit_before_the_deadline() {
+        let run = |script: &str, limit| ask_app("/bin/sh", &["-c", script], Instant::now() + limit);
+        assert!(run("printf '{}'", WAIT).is_ok());
+        assert!(run("printf '{}'; exit 1", WAIT).is_err());
+        assert!(run("printf '{'", WAIT).is_err());
+        // Valid JSON even if a reader silently truncates it after MAX_ANSWER.
+        let err = run("printf '{}%4194304s' ''", WAIT).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        for script in ["exec sleep 10", "printf '{}'; exec 1>&-; exec sleep 10"] {
+            let start = Instant::now();
+            let err = run(script, Duration::from_millis(200)).unwrap_err();
+            assert!(matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock));
+            assert!(start.elapsed() < WAIT);
+        }
     }
 
     #[test]
@@ -253,6 +316,7 @@ mod tests {
         assert_eq!(owner(&Json::parse(status).unwrap()).unwrap(), Some((42, "me".to_owned())));
         for bad in [
             status.replace("Running", "Stopped"),
+            status.replace("\"me\"", "\"Tagged-Devices\""),
             status.replace("null", "false"),
             status.replace("null", "[null]"),
             status.replace("42", "0"),
@@ -275,7 +339,7 @@ mod tests {
             who.replace("one.tail.", ""),
             who.replace("fd7a::1", "fd7a::2"),
             who.replace("\"ID\":42", "\"ID\":7"),
-            who.replace("\"me\"", "\"tagged-devices\""),
+            who.replace("\"me\"", "\"TAGGED-DEVICES\""),
             who.replace("\"Tags\"", "\"Expired\":true,\"Tags\""),
         ] {
             assert!(device(&Json::parse(&bad).unwrap(), addr).is_err());

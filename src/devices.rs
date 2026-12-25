@@ -1,9 +1,12 @@
 //! Which devices of the owner get in: a file with one device in each line, that `pytty` reads
 //! too.
 
+use std::ffi::OsString;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
 
 const MAX_LIST: u64 = 256 << 10;
 
@@ -31,11 +34,19 @@ impl Devices {
     }
 
     fn entries(&self) -> io::Result<Vec<String>> {
-        let path = self.file.as_ref().ok_or_else(|| io::Error::other("no devices file path"))?;
+        let path = self.file.as_ref().ok_or_else(|| {
+            io::Error::other("set --devices /path/to/tyttyy/devices and add one Tailscale device ID per line")
+        })?;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(path)?;
+            .open(path)
+            .map_err(|err| {
+                io::Error::new(err.kind(), format!(
+                    "{}: {err}. To allow a device, add its Tailscale ID on its own line in this file",
+                    path.display()
+                ))
+            })?;
         if !file.metadata()?.is_file() {
             return Err(io::Error::other("expected a regular devices file"));
         }
@@ -59,6 +70,27 @@ impl Devices {
         }
     }
 
+    /// The same for a device that is connected. It asks again after a second before it says no,
+    /// because an editor can be writing the file.
+    pub fn check_again(&self, device: &Device) -> io::Result<()> {
+        self.check(device).or_else(|_| {
+            thread::sleep(Duration::from_secs(1));
+            self.check(device)
+        })
+    }
+
+    /// The options that give the same list to another process.
+    pub fn options(&self) -> Vec<OsString> {
+        let fixed = self.fixed.iter().map(OsString::from);
+        let mut all: Vec<_> = fixed.flat_map(|entry| ["--device".into(), entry]).collect();
+        if let Some(file) = &self.file {
+            all.push("--devices".into());
+            all.push(file.into());
+        }
+        all
+    }
+
+    /// For the log at the start.
     pub fn describe(&self) -> String {
         match self.entries() {
             Ok(entries) => format!("only the devices of the list: {}", entries.len()),
@@ -188,6 +220,8 @@ mod tests {
         std::os::unix::fs::symlink("/no/such/list", &file).unwrap();
         let linked = Devices::new(Vec::new(), None, Some(file.clone()));
         assert_eq!(gets_in(&linked), [false, false], "a link to nothing");
+        let parent = Devices::new(vec!["n2".into()], None, Some(file.join("devices")));
+        assert_eq!(gets_in(&parent), [false, false], "a broken directory link");
         std::fs::remove_file(&file).unwrap();
     }
 }

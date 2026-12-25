@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use crate::crypto;
+use crate::devices::{Device, Devices};
 use crate::holder;
 use crate::outbox::Outbox;
 use crate::paths;
@@ -69,9 +70,43 @@ pub fn resolve_session_socket(state_dir: &Path, query: &str) -> Result<(String, 
 /// Run the client protocol server on stdin/stdout (`tyttyy serve`). With `socket` they are one
 /// network connection, whose other end can go away without a word.
 pub fn run_serve(state_dir: PathBuf, socket: bool) -> io::Result<()> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    serve_stream(state_dir, stdin.lock(), stdout, socket)
+    if socket {
+        let tcp = TcpStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+        serve_stream(state_dir, tcp.try_clone()?, tcp.try_clone()?, Some(tcp))
+    } else {
+        serve_stream(state_dir, io::stdin().lock(), io::stdout(), None)
+    }
+}
+
+/// How often an open connection looks at the list of devices.
+const DEVICE_CHECK: Duration = Duration::from_secs(5);
+
+/// Ends this process when the device at the other end leaves the list. The whole process: that
+/// ends each stream too, and not the sessions. The listener can be gone by then.
+pub fn watch_device(devices: Devices, device: Device) -> io::Result<()> {
+    // The list may have changed between admission and exec. Check before reading requests.
+    devices.check(&device)?;
+    thread::Builder::new().spawn(move || {
+        loop {
+            thread::sleep(DEVICE_CHECK);
+            if let Err(why) = devices.check_again(&device) {
+                // A full stderr pipe must not keep a revoked connection alive.
+                let (done, logged) = mpsc::channel();
+                let _ = thread::Builder::new().spawn(move || {
+                    let name = device.name.trim_end_matches('.');
+                    let _ = writeln!(
+                        io::stderr(),
+                        "tyttyy: closed the connection of {name} (id {}): {why}",
+                        device.id
+                    );
+                    let _ = done.send(());
+                });
+                let _ = logged.recv_timeout(Duration::from_millis(100));
+                std::process::exit(0);
+            }
+        }
+    })?;
+    Ok(())
 }
 
 /// The time between two pings of a network connection. No answer to three of them is its end.
@@ -470,25 +505,22 @@ impl FrontShared {
     }
 }
 
-/// Serve the client protocol over a stream pair. With `socket`, stdin is the TCP connection.
+/// For a network connection, pass a clone of the TCP socket for timeouts and shutdown.
 pub fn serve_stream<R: Read, W: Write + Send + 'static>(
     state_dir: PathBuf,
     reader: R,
     writer: W,
-    socket: bool,
+    socket: Option<TcpStream>,
 ) -> io::Result<()> {
     let _ = paths::ensure_state_dirs(&state_dir);
     let out = Arc::new(Outbox::default());
     let written = out.clone();
     let every = ping_interval();
-    let socket = if socket {
-        let tcp = TcpStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let socket = socket.map(Arc::new);
+    if let Some(tcp) = &socket {
         // Even a peer that writes (or a legacy client) can stop reading.
         tcp.set_write_timeout(Some(every.saturating_mul(3)))?;
-        Some(Arc::new(tcp))
-    } else {
-        None
-    };
+    }
     let writer_socket = socket.clone();
 
     let writer_handle = thread::spawn(move || {

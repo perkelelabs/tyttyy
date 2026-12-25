@@ -1,7 +1,7 @@
 //! `tyttyy listen` with a Tailscale that is not one, the streams of the client protocol, and
 //! the program next to an older version of itself.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -414,6 +414,10 @@ fn a_list_lets_in_only_its_devices() {
     std::fs::remove_file(dir.0.join("config/tyttyy/devices")).unwrap();
     let listener = Listener::start(Path::new(NEW), &dir.0, &args);
     assert!(listener.logs("nobody"));
+    assert!(listener.logs(dir.0.join("config/tyttyy/devices").to_str().unwrap()));
+    assert!(listener.logs("add its Tailscale ID"));
+    #[cfg(target_os = "macos")]
+    assert!(listener.logs("cannot distinguish connections from other local users"));
     assert!(is_refused(listener.device(5)));
     let file = dir.0.join("config/tyttyy/devices");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -445,6 +449,106 @@ fn a_list_lets_in_only_its_devices() {
         .output()
         .unwrap();
     assert!(!output.status.success());
+}
+
+#[test]
+fn a_front_checks_the_list_before_serving_queued_requests() {
+    let dir = Dir::new();
+    let file = dir.0.join("devices");
+    std::fs::write(&file, "box1\n").unwrap();
+    let output = Command::new(NEW)
+        .env("TYTTYY_STATE_DIR", &dir.0)
+        .args(["serve", "--socket", "--peer-id", "n5CNTRL", "--peer-name", "box5.tail."])
+        .arg("--devices")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not in the list"));
+}
+
+#[test]
+fn a_device_that_leaves_the_list_loses_its_connections() {
+    let dir = Dir::new();
+    let socket = fake_tailscaled(&dir.0, "null");
+    let args = ["--tailscaled", socket.to_str().unwrap()];
+    let file = dir.0.join("config/tyttyy/devices");
+    std::fs::write(&file, "box1\nn5CNTRL\n").unwrap();
+    let listener = Listener::start(Path::new(NEW), &dir.0, &args);
+    let (stays, leaves) = (Client::new(listener.device(1)), listener.device(5));
+    let client = Client::new(leaves.try_clone().unwrap());
+    let session = client.spawn("cat");
+    client.attach(&session);
+    client.type_line(&session, 1, "before");
+    // A stream to a port ends with it, and nothing goes on over UDP.
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    assert!(matches!(
+        client.open_port(1, 1 << 18, server.local_addr().unwrap().port()),
+        ClientReply::Opened { .. }
+    ));
+    let (mut port, _) = server.accept().unwrap();
+    port.set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let udp = client.call(ClientRequest::OpenUdp { bind_ip: None });
+    assert!(matches!(udp, ClientReply::Failed(_)), "{udp:?}");
+
+    // The fronts must keep checking even after the listener exits.
+    drop(listener);
+    std::fs::write(&file, "n1CNTRL\n").unwrap();
+    let started = Instant::now();
+    assert!(matches!(port.read(&mut [0]), Ok(0) | Err(_)));
+    let _ = (&leaves).read_to_end(&mut Vec::new());
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(matches!(stays.call(ClientRequest::Sessions),
+        ClientReply::Sessions(list) if list.len() == 1 && list[0].id == session));
+    stays.attach(&session);
+    // The clients here have one key, so the numbers go on.
+    stays.type_line(&session, 2, "after");
+
+    std::fs::remove_file(&file).unwrap();
+    let started = Instant::now();
+    while let Ok(Some(_)) = stays.0.recv() {}
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(front::list_sessions(&dir.0).unwrap().len(), 1);
+}
+
+#[test]
+fn a_full_log_cannot_delay_revocation_of_a_command_line_device() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let dir = Dir::new();
+    let file = dir.0.join("custom-list");
+    std::fs::write(&file, "").unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let (tcp, _) = listener.accept().unwrap();
+    let (mut log, unread) = UnixStream::pair().unwrap();
+    log.set_nonblocking(true).unwrap();
+    let err = log.write_all(&vec![0; 8 << 20]).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    log.set_nonblocking(false).unwrap();
+    let mut child = Command::new(NEW)
+        .env("TYTTYY_STATE_DIR", &dir.0)
+        .args(["serve", "--socket", "--peer-id", "n5CNTRL", "--peer-name", "box5.tail."])
+        .args(["--device", "box5", "--devices"])
+        .arg(&file)
+        .stdin(OwnedFd::from(tcp.try_clone().unwrap()))
+        .stdout(OwnedFd::from(tcp))
+        .stderr(OwnedFd::from(log))
+        .spawn()
+        .unwrap();
+    let peer = Client::new(client.try_clone().unwrap());
+    std::fs::remove_file(file).unwrap();
+    let closed = is_refused(client);
+    drop(unread);
+    drop(peer);
+    if !closed {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    assert!(closed && status.success());
 }
 
 #[test]
@@ -503,10 +607,47 @@ fn the_check_cannot_be_left_out_by_accident() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    for args in [vec!["--owner", ""], vec!["--no-identity-check"]] {
+    for args in [
+        vec!["--owner", ""],
+        vec!["--no-identity-check", "--address", "0.0.0.0"],
+        vec!["--no-identity-check", "--owner", OWNER],
+        vec!["--no-identity-check", "--devices", "devices"],
+    ] {
         assert!(!Command::new(NEW).args(["listen", "--port", "0"])
             .args(args).output().unwrap().status.success());
     }
+}
+
+#[test]
+fn unchecked_tests_are_local_warn_and_still_refuse_udp() {
+    let dir = Dir::new();
+    let listener = Listener::start(Path::new(NEW), &dir.0, &["--no-identity-check"]);
+    assert!(listener.logs("WARNING: --no-identity-check"));
+    assert!(listener.logs("listening on 127.0.0.1:"));
+    let client = Client::new(listener.connect());
+    assert!(matches!(client.call(ClientRequest::Sessions), ClientReply::Sessions(_)));
+    assert!(matches!(client.call(ClientRequest::OpenUdp { bind_ip: None }), ClientReply::Failed(_)));
+}
+
+#[test]
+fn a_failed_writer_shuts_down_the_supplied_connection() {
+    let dir = Dir::new();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (socket, _) = listener.accept().unwrap();
+    // Keep a descriptor open so that only shutdown can give the client EOF.
+    let _keep = socket.try_clone().unwrap();
+    let (writer, closed) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(closed);
+    let path = dir.0.clone();
+    let front = thread::spawn(move || {
+        front::serve_stream(path, socket.try_clone().unwrap(), writer, Some(socket))
+    });
+    let (tag, body) = ClientRequest::Hello { major: 1, minor: 3 }.encode();
+    tyttyy::proto::write_frame(&mut client, tag, 1, &body).unwrap();
+    assert!(is_refused(client));
+    front.join().unwrap().unwrap();
 }
 
 #[test]
@@ -552,24 +693,25 @@ fn a_client_that_went_away_without_a_word_is_noticed() {
     }
     // A client that answers stays, and so does one that is too old to be asked.
     let new = listener.client();
-    let (tag, body) = ClientRequest::Hello { major: 1, minor: 0 }.encode();
-    let mut old = listener.device(1);
-    tyttyy::proto::write_frame(&mut old, tag, 1, &body).unwrap();
+    let legacy = [0, 1, 2].map(|minor| {
+        let (tag, body) = ClientRequest::Hello { major: 1, minor }.encode();
+        let mut old = listener.device(1);
+        tyttyy::proto::write_frame(&mut old, tag, 1, &body).unwrap();
+        old
+    });
     let until = Instant::now() + Duration::from_secs(5);
     while Instant::now() < until {
         new.call(ClientRequest::Sessions);
         thread::sleep(Duration::from_millis(100));
     }
     let (tag, body) = ClientRequest::Sessions.encode();
-    tyttyy::proto::write_frame(&mut old, tag, 2, &body).unwrap();
-    let mut old = BufReader::new(old);
-    let hello = tyttyy::proto::read_frame(&mut old).unwrap().unwrap();
-    let sessions = tyttyy::proto::read_frame(&mut old).unwrap().unwrap();
-    assert_eq!(
-        (hello.req_id, sessions.req_id),
-        (1, 2),
-        "and no ping between"
-    );
+    for mut old in legacy {
+        tyttyy::proto::write_frame(&mut old, tag, 2, &body).unwrap();
+        let mut old = BufReader::new(old);
+        let hello = tyttyy::proto::read_frame(&mut old).unwrap().unwrap();
+        let sessions = tyttyy::proto::read_frame(&mut old).unwrap().unwrap();
+        assert_eq!((hello.req_id, sessions.req_id), (1, 2), "no ping between");
+    }
 }
 
 #[test]

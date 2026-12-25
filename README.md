@@ -17,7 +17,7 @@ attach to it later.
   protocol over stdin/stdout (locally or over `ssh <host> tyttyy serve`). Discovers all
   holders in the state directory, spawns new ones, relays byte streams and events, and
   serves clients across holder versions.
-- **Listener** (`tyttyy listen`): a Linux process that brings the sessions to listed devices of
+- **Listener** (`tyttyy listen`): brings sessions on Linux and macOS to listed devices of
   the same Tailscale user. It starts a front for each connection ([setup](docs/listen.md)).
 
 ## State directory

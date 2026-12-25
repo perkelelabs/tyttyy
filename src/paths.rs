@@ -143,13 +143,13 @@ pub fn check_peer_uid(stream: &UnixStream) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     let cred = rustix::net::sockopt::socket_peercred(stream)?;
     Ok(cred.uid.as_raw())
 }
 
 #[cfg(target_os = "macos")]
-fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     use std::os::fd::AsRawFd;
     let mut uid: libc::uid_t = 0;
     let mut gid: libc::gid_t = 0;
@@ -161,7 +161,7 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn peer_uid(_stream: &UnixStream) -> io::Result<u32> {
+pub(crate) fn peer_uid(_stream: &UnixStream) -> io::Result<u32> {
     Ok(rustix::process::geteuid().as_raw())
 }
 

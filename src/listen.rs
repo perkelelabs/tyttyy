@@ -2,6 +2,7 @@
 //! tailnet. `tailscale serve` brings the connections with a PROXY protocol header, and Tailscale
 //! tells whose device that is. Each connection that gets in has a `tyttyy serve` of its own.
 
+use std::ffi::OsString;
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
@@ -28,6 +29,7 @@ const SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
 
 pub struct Config {
     pub port: u16,
+    pub check_identity: bool,
     /// `None`: the user of this device.
     pub owner: Option<String>,
     /// The devices of the owner that get in: names or ids, and a file with more of them.
@@ -46,17 +48,27 @@ struct Guard {
 
 /// Serves until the process ends.
 pub fn run(config: Config) -> io::Result<()> {
-    if !cfg!(target_os = "linux") {
-        return Err(io::Error::other("cannot verify the local proxy on this platform"));
-    }
-    let tailscale = Tailscale::new(config.tailscaled);
-    if config.owner.as_deref().is_some_and(|s| !crate::tailscale::valid_login(s)) {
-        return Err(io::Error::other("invalid --owner"));
-    }
-    let (user_id, owner) = wait_for_owner(&tailscale, config.owner)?;
-    let devices = Devices::new(config.devices, config.devices_file, paths::devices_file());
-    eprintln!("tyttyy: who gets in, of {owner}: {}", devices.describe());
-    let guard = Arc::new(Guard { owner, user_id, devices, tailscale });
+    let guard = if config.check_identity {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(io::Error::other("cannot verify the local proxy on this platform"));
+        }
+        #[cfg(target_os = "macos")]
+        eprintln!("tyttyy: WARNING: macOS cannot distinguish connections from other local users. They can supply a false PROXY header. Use only on a trusted Mac.");
+        if config.owner.as_deref().is_some_and(|s| !crate::tailscale::valid_login(s)) {
+            return Err(io::Error::other("invalid --owner"));
+        }
+        let tailscale = Tailscale::new(config.tailscaled);
+        let (user_id, owner) = wait_for_owner(&tailscale, config.owner)?;
+        let devices = Devices::new(config.devices, config.devices_file, paths::devices_file());
+        eprintln!("tyttyy: who gets in, of {owner}: {}", devices.describe());
+        Some(Arc::new(Guard { owner, user_id, devices, tailscale }))
+    } else {
+        if config.owner.is_some() || !config.devices.is_empty() || config.devices_file.is_some() {
+            return Err(io::Error::other("--no-identity-check cannot enforce owner or device restrictions"));
+        }
+        eprintln!("tyttyy: WARNING: --no-identity-check is for tests only. Anyone who can reach 127.0.0.1 gets in.");
+        None
+    };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, config.port))?;
     eprintln!("tyttyy: listening on {}", listener.local_addr()?);
     let (unknown, total) = (Counter::default(), Counter::default());
@@ -77,12 +89,16 @@ pub fn run(config: Config) -> io::Result<()> {
         let guard = guard.clone();
         let handle = move || {
             let _connection = connection;
-            if let Err(err) = guard.admit(&stream, deadline) {
-                eprintln!("tyttyy: refused a connection: {err}");
-                return;
-            }
+            let options = match guard.as_ref().map(|guard| guard.admit(&stream, deadline)) {
+                None => Vec::new(),
+                Some(Ok(options)) => options,
+                Some(Err(err)) => {
+                    eprintln!("tyttyy: refused a connection: {err}");
+                    return;
+                }
+            };
             drop(ticket);
-            if let Err(err) = serve(stream) {
+            if let Err(err) = serve(stream, options) {
                 eprintln!("tyttyy: {err}");
             }
         };
@@ -129,8 +145,10 @@ struct Ticket(Counter);
 
 impl Counter {
     fn enter(&self, most: usize) -> Option<Ticket> {
-        let ticket = Ticket(self.clone());
-        (self.0.fetch_add(1, Ordering::AcqRel) < most).then_some(ticket)
+        self.0.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+            (n < most).then(|| n + 1)
+        }).ok()?;
+        Some(Ticket(self.clone()))
     }
 }
 
@@ -145,7 +163,7 @@ impl Drop for Ticket {
 }
 
 impl Guard {
-    fn admit(&self, stream: &TcpStream, deadline: Instant) -> io::Result<()> {
+    fn admit(&self, stream: &TcpStream, deadline: Instant) -> io::Result<Vec<OsString>> {
         let sender = check_sender(stream)?;
         let address = read_header(&mut Deadline(stream, deadline))?;
         let deadline = Tailscale::deadline();
@@ -169,22 +187,72 @@ impl Guard {
         if check_sender(stream)? != sender || Instant::now() >= deadline {
             return Err(io::Error::other("sender changed or admission expired"));
         }
-        Ok(())
+        let mut options = self.devices.options();
+        options.extend([
+            OsString::from("--peer-name"),
+            device.name.into(),
+            "--peer-id".into(),
+            device.id.into(),
+        ]);
+        Ok(options)
     }
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn trusted_uid(uid: u32) -> io::Result<()> {
-    if uid == 0 || (uid == rustix::process::geteuid().as_raw() && uid != 65534) {
+    #[cfg(target_os = "linux")]
+    {
+        // Unmapped users can all appear under the same configurable UID.
+        let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid")?;
+        if overflow.trim().parse::<u32>().ok().is_none_or(|value| value == uid) {
+            return Err(io::Error::other("ambiguous local user"));
+        }
+    }
+    if uid == 0 || uid == rustix::process::geteuid().as_raw() {
         Ok(())
     } else {
         Err(io::Error::other(format!("untrusted local user {uid}")))
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn check_sender(_: &TcpStream) -> io::Result<u64> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(target_os = "macos")]
+fn check_sender(stream: &TcpStream) -> io::Result<u64> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    if !stream.peer_addr()?.ip().is_loopback() {
+        return Err(io::Error::other("expected a local proxy"));
+    }
+    // EV_EOF reports a FIN even when client requests remain in the receive buffer.
+    // SAFETY: kqueue returns a new descriptor on success.
+    let fd = unsafe { libc::kqueue() };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let queue = unsafe { OwnedFd::from_raw_fd(fd) };
+    let change = libc::kevent {
+        ident: stream.as_raw_fd() as _,
+        filter: libc::EVFILT_READ,
+        flags: libc::EV_ADD,
+        fflags: 0,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let mut event = change;
+    let now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: both descriptors and the single input and output entries live through the call.
+    let n = unsafe { libc::kevent(queue.as_raw_fd(), &change, 1, &mut event, 1, &now) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if n != 0 && event.flags & (libc::EV_EOF | libc::EV_ERROR) != 0 {
+        return Err(io::Error::other("the proxy disconnected"));
+    }
+    // Darwin does not expose the local TCP sender's UID or socket inode here.
+    Ok(0)
 }
 
 #[cfg(target_os = "linux")]
@@ -303,12 +371,13 @@ fn read_header(from: &mut impl Read) -> io::Result<SocketAddr> {
 /// Runs `tyttyy serve` for the connection until it ends. A process of its own, as for each
 /// client: a failure ends one connection, an update of the program counts for the next one, and
 /// a restart of this listener ends none.
-fn serve(stream: TcpStream) -> io::Result<()> {
+fn serve(stream: TcpStream, options: Vec<OsString>) -> io::Result<()> {
     stream.set_read_timeout(None)?;
     stream.set_nodelay(true)?;
     let input = OwnedFd::from(stream.try_clone()?);
     let mut child = Command::new(paths::own_exe()?)
         .args(["serve", "--socket"])
+        .args(options)
         .stdin(input)
         .stdout(OwnedFd::from(stream))
         .spawn()?;
@@ -337,6 +406,7 @@ mod tests {
             .map(|_| reserve(&total, &unknown).unwrap())
             .collect();
         assert!(reserve(&total, &unknown).is_none());
+        assert_eq!(total.0.load(Ordering::Relaxed), MAX_CONNECTIONS);
         drop(admitted);
         assert!(reserve(&total, &unknown).is_none());
         drop(pending);
@@ -397,7 +467,8 @@ mod tests {
         for bad in [row.replace(" 01 ", " 06 "), row.replace("123", "0"), row.repeat(2)] {
             assert!(sender_of(bad.as_bytes(), peer, own).is_err());
         }
-        assert!(trusted_uid(65534).is_err());
+        let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid").unwrap();
+        assert!(trusted_uid(overflow.trim().parse().unwrap()).is_err());
     }
 
     #[cfg(target_os = "linux")]
