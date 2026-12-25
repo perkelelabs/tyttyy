@@ -491,6 +491,7 @@ fn retryable(req: &ClientRequest) -> bool {
             | ClientRequest::Report { .. }
             | ClientRequest::History { .. }
             | ClientRequest::ProcessInfo { .. }
+            | ClientRequest::AgentLog { .. }
             | ClientRequest::Input { seq: 1.., .. }
             | ClientRequest::Answer { seq: 1.., .. }
             | ClientRequest::Resize { seq: 1.., .. }

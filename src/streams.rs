@@ -1,8 +1,8 @@
-//! Streams inside the connection of a client, each to a TCP port on loopback.
-//! Each side sends only as much as the other one allowed.
+//! Streams inside the connection of a client: to a TCP port on loopback, or a part of the log of
+//! an agent. Each side sends only as much as the other one allowed.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, Weak};
@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 
+use crate::agent_log::AgentLog;
 use crate::outbox::{Flow, Outbox};
 use crate::proto::ClientReply;
 
@@ -105,21 +106,96 @@ impl Streams {
     /// Opens a stream on a thread of its own, which also sends the reply.
     pub fn open_port(self: &Arc<Self>, req_id: u64, id: u32, window: u32, port: u16) {
         let stream = Arc::new(Stream::new(req_id, id, window));
+        self.start(stream, move |streams, stream| streams.port(stream, port));
+    }
+
+    /// `None`: the client asks for a log that the session does not have now.
+    pub fn open_log(
+        self: &Arc<Self>,
+        req_id: u64,
+        id: u32,
+        window: u32,
+        log: Option<AgentLog>,
+        from: u64,
+        len: u64,
+    ) {
+        let stream = Arc::new(Stream::new(req_id, id, window));
+        // The client writes nothing.
+        stream.flow.input_ended.store(true, Ordering::SeqCst);
+        self.start(stream, move |streams, stream| {
+            let log = log.ok_or_else(|| io::Error::other("the log is another file now"))?;
+            let mut file = log.open()?;
+            file.seek(SeekFrom::Start(from))?;
+            streams.send(stream, file.take(len))
+        });
+    }
+
+    fn start(
+        self: &Arc<Self>,
+        stream: Arc<Stream>,
+        run: impl FnOnce(&Arc<Self>, &Arc<Stream>) -> io::Result<()> + Send + 'static,
+    ) {
         let inserted = self.registry.lock().insert(&stream);
         if let Err(why) = inserted {
-            return self.out.push(req_id, ClientReply::Failed(why.into()));
+            return self
+                .out
+                .push(stream.req_id, ClientReply::Failed(why.into()));
         }
         let (streams, worker) = (self.clone(), stream.clone());
         let started = thread::Builder::new()
             .name("tyttyy-stream".into())
             .spawn(move || {
-                if let Err(err) = streams.port(&worker, port) {
+                if let Err(err) = run(&streams, &worker) {
                     streams.abort(&worker, Some(&err.to_string()));
                 }
             });
         if started.is_err() {
             self.abort(&stream, Some("no thread for the stream"));
         }
+    }
+
+    /// Sends what `from` has, and the end.
+    fn send(&self, stream: &Arc<Stream>, mut from: impl Read) -> io::Result<()> {
+        let opened = ClientReply::Opened { window: 0 };
+        if !self.out.push_stream(&stream.flow, stream.req_id, opened) {
+            return Ok(());
+        }
+        let mut buf = vec![0; CHUNK];
+        loop {
+            let n = from.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let mut sent = 0;
+            while sent < n {
+                let mut state = stream.state.lock();
+                while state.credit == 0 && !state.closed {
+                    stream.changed.wait(&mut state);
+                }
+                if state.closed {
+                    return Ok(());
+                }
+                let part = ((n - sent) as u64).min(state.credit) as usize;
+                state.credit -= part as u64;
+                drop(state);
+                let reply = ClientReply::StreamData {
+                    stream: stream.id,
+                    data: buf[sent..sent + part].to_vec(),
+                };
+                if !self.out.push_stream(&stream.flow, 0, reply) {
+                    return Ok(());
+                }
+                sent += part;
+            }
+        }
+        let end = ClientReply::StreamEnd {
+            stream: stream.id,
+            error: None,
+        };
+        // With the input ended this end is the last thing of the stream.
+        self.out.push_stream(&stream.flow, 0, end);
+        self.remove(stream);
+        Ok(())
     }
 
     fn get(&self, id: u32) -> Option<Arc<Stream>> {

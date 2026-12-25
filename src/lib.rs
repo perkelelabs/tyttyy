@@ -1,5 +1,6 @@
 //! `tyttyy`: persistent headless terminal session daemon (holder + front).
 
+pub mod agent_log;
 pub mod cli;
 pub mod crypto;
 pub mod devices;

@@ -20,10 +20,11 @@ use rustix::net::{
     SendAncillaryMessage, SendFlags,
 };
 
+use crate::agent_log::{AgentLog, Certainty};
 use crate::osc::{BlockedKind, ProgramState, ProgramStatusReport};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 4;
+pub const PROTOCOL_MINOR: u16 = 5;
 /// The first minor version whose clients answer a ping.
 pub const PING_MINOR: u64 = 3;
 /// The first minor version with `Answer`, of fronts and of holders.
@@ -1321,6 +1322,25 @@ pub enum ClientRequest {
         window: u32,
         port: u16,
     },
+    /// Which log the agent in the session writes. The reply comes when it is not the `file` with
+    /// `size` and `status` any more, or after `wait_ms`.
+    AgentLog {
+        session: String,
+        hint: String,
+        file: String,
+        size: u64,
+        status: String,
+        wait_ms: u32,
+    },
+    /// A stream with up to `len` bytes of that log from the byte `from`.
+    ReadLog {
+        stream: u32,
+        window: u32,
+        session: String,
+        file: String,
+        from: u64,
+        len: u64,
+    },
     StreamData {
         stream: u32,
         data: Vec<u8>,
@@ -1437,6 +1457,38 @@ impl ClientRequest {
                 e.str(session);
                 15
             }
+            Self::AgentLog {
+                session,
+                hint,
+                file,
+                size,
+                status,
+                wait_ms,
+            } => {
+                e.str(session);
+                e.str(hint);
+                e.str(file);
+                e.u64(*size);
+                e.str(status);
+                e.u32(*wait_ms);
+                28
+            }
+            Self::ReadLog {
+                stream,
+                window,
+                session,
+                file,
+                from,
+                len,
+            } => {
+                e.u32(*stream);
+                e.u32(*window);
+                e.str(session);
+                e.str(file);
+                e.u64(*from);
+                e.u64(*len);
+                29
+            }
             Self::OpenPort {
                 stream,
                 window,
@@ -1534,6 +1586,22 @@ impl ClientRequest {
                 seq: d.u64()?,
                 data: d.bytes()?,
             },
+            28 => Self::AgentLog {
+                session: d.str()?,
+                hint: d.str()?,
+                file: d.str()?,
+                size: d.u64()?,
+                status: d.str()?,
+                wait_ms: d.u32()?,
+            },
+            29 => Self::ReadLog {
+                stream: d.u32()?,
+                window: d.u32()?,
+                session: d.str()?,
+                file: d.str()?,
+                from: d.u64()?,
+                len: d.u64()?,
+            },
             20 => Self::OpenPort {
                 stream: d.u32()?,
                 window: d.u32()?,
@@ -1619,6 +1687,8 @@ pub enum ClientReply {
     Opened {
         window: u32,
     },
+    /// Without the path: the client does not need it.
+    AgentLog(AgentLog),
     StreamData {
         stream: u32,
         data: Vec<u8>,
@@ -1750,6 +1820,15 @@ impl ClientReply {
                 e.event(event);
                 103
             }
+            Self::AgentLog(log) => {
+                e.u8(log.certainty as u8);
+                e.str(&log.agent);
+                e.str(&log.conversation);
+                e.str(&log.file);
+                e.u64(log.size);
+                e.str(&log.status);
+                22
+            }
             Self::Opened { window } => {
                 e.u32(*window);
                 20
@@ -1844,6 +1923,15 @@ impl ClientReply {
             },
             103 => Self::Event(d.event()?),
             20 => Self::Opened { window: d.u32()? },
+            22 => Self::AgentLog(AgentLog {
+                certainty: Certainty::from_u8(d.u8()?),
+                agent: d.str()?,
+                conversation: d.str()?,
+                file: d.str()?,
+                size: d.u64()?,
+                status: d.str()?,
+                path: std::path::PathBuf::new(),
+            }),
             110 => Self::StreamData {
                 stream: d.u32()?,
                 data: d.bytes()?,
@@ -1940,6 +2028,22 @@ mod tests {
                 window,
                 port: 8094,
             },
+            ClientRequest::AgentLog {
+                session: "a".into(),
+                hint: "b".into(),
+                file: "1-2".into(),
+                size: u64::MAX,
+                status: "busy".into(),
+                wait_ms: 9,
+            },
+            ClientRequest::ReadLog {
+                stream,
+                window,
+                session: "a".into(),
+                file: "1-2".into(),
+                from: 5,
+                len: 6,
+            },
             ClientRequest::StreamData {
                 stream,
                 data: b"x".to_vec(),
@@ -1956,6 +2060,15 @@ mod tests {
         }
         for reply in [
             ClientReply::Opened { window },
+            ClientReply::AgentLog(AgentLog {
+                certainty: Certainty::Likely,
+                agent: "codex".into(),
+                conversation: "c".into(),
+                file: "1-2".into(),
+                size: 7,
+                status: String::new(),
+                path: std::path::PathBuf::new(),
+            }),
             ClientReply::StreamData {
                 stream,
                 data: b"x".to_vec(),

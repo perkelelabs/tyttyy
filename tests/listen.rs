@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use tyttyy::agent_log::{AgentLog, Certainty};
 use tyttyy::front::{self, FrontClient};
 use tyttyy::proto::{
     ClientReply, ClientRequest, HolderRequest, PROTOCOL_MAJOR, PROTOCOL_MINOR, PtySize, Role,
@@ -1134,4 +1135,120 @@ fn a_listener_starts_sessions_after_its_file_was_replaced() {
         before.spawn("cat");
         listener.client().spawn("cat");
     }
+}
+
+/// A false Claude Code: the file of its process id names the conversation.
+const FALSE_CLAUDE: &str = r#"#!/bin/sh
+mkdir -p "$HOME/.claude/sessions" "$HOME/.claude/projects/-work"
+use() { echo "{\"sessionId\":\"$1\",\"status\":\"idle\"}" > "$HOME/.claude/sessions/$$.json"; }
+log() { echo "$HOME/.claude/projects/-work/$1.jsonl"; }
+a=01a2a979-287c-70f0-b250-da16011ecc19
+b=01a2a978-53b0-7083-9806-d0a2f0d4e834
+use $a
+echo ready
+while read -r word; do
+  case $word in
+    say) echo one >> "$(log $a)" ;;
+    clear) echo new > "$(log $b)"; use $b ;;
+    shrink) : > "$(log $b)" ;;
+  esac
+done
+"#;
+
+#[test]
+fn a_client_reads_and_follows_the_log_of_the_agent_in_a_session() {
+    let dir = Dir::new();
+    let home = dir.0.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let program = dir.0.join("claude");
+    let script = dir.0.join("script");
+    std::fs::write(&script, FALSE_CLAUDE).unwrap();
+    copy(&script, &program);
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let front = serve(Path::new(NEW), &dir.0);
+    let client = &front.1;
+    let session = client.spawn(&format!(
+        "export HOME='{}'; env '{}'; sleep 100",
+        home.display(),
+        program.display()
+    ));
+    // `sh -c` has no job control: the leader of the group is the shell, the agent is below it.
+    let ask = |known: Option<&AgentLog>, wait_ms: u32| {
+        let request = ClientRequest::AgentLog {
+            session: session.clone(),
+            hint: String::new(),
+            file: known.map_or("", |log| &log.file).to_owned(),
+            size: known.map_or(0, |log| log.size),
+            status: known.map_or("", |log| &log.status).to_owned(),
+            wait_ms,
+        };
+        match client.call(request) {
+            ClientReply::AgentLog(log) => log,
+            other => panic!("{other:?}"),
+        }
+    };
+    let until = |known: Option<&AgentLog>, wanted: &dyn Fn(&AgentLog) -> bool| {
+        for _ in 0..200 {
+            let log = ask(known, 0);
+            if wanted(&log) {
+                return log;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the log did not come: {:?}", ask(known, 0));
+    };
+    let read = |log: &AgentLog, id: u32, from: u64, window: u32| {
+        let request = ClientRequest::ReadLog {
+            stream: id,
+            window,
+            session: session.clone(),
+            file: log.file.clone(),
+            from,
+            len: 100,
+        };
+        match client.call(request) {
+            ClientReply::Opened { window: 0 } => Ok(client.read(id, usize::MAX)),
+            ClientReply::Failed(why) => Err(why),
+            other => panic!("{other:?}"),
+        }
+    };
+    let empty = until(None, &|log| log.certainty == Certainty::Empty);
+    assert_eq!((empty.agent.as_str(), empty.size), ("claude", 0));
+    client.attach(&session);
+    client.type_line(&session, 1, "say");
+    let first = until(None, &|log| log.size == 4);
+    assert_eq!(first.certainty, Certainty::Sure);
+    assert_eq!(read(&first, 1, 0, 2), Ok((b"one\n".to_vec(), Some(None))));
+    assert_eq!(read(&first, 1, 2, 99), Ok((b"e\n".to_vec(), Some(None))));
+    assert_eq!(read(&first, 1, 9, 99), Ok((Vec::new(), Some(None))));
+
+    // A wait ends soon after the log grows, and else at its limit.
+    let started = Instant::now();
+    assert_eq!(ask(Some(&first), 300), first);
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    client.type_line(&session, 2, "say");
+    let started = Instant::now();
+    assert_eq!(ask(Some(&first), 20_000).size, 8);
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    client.type_line(&session, 3, "clear");
+    let second = until(None, &|log| log.conversation.starts_with("01a2a978"));
+    assert_ne!(first.file, second.file);
+    assert!(read(&first, 1, 0, 9).is_err(), "not of the session now");
+    assert_eq!(read(&second, 1, 0, 9).unwrap().0, b"new\n");
+    client.type_line(&session, 4, "shrink");
+    let shrunk = ask(Some(&second), 20_000);
+    assert_eq!((shrunk.file, shrunk.size), (second.file, 0));
+
+    let shell = client.spawn("sleep 100");
+    let request = ClientRequest::AgentLog {
+        session: shell,
+        hint: String::new(),
+        file: String::new(),
+        size: 0,
+        status: String::new(),
+        wait_ms: 0,
+    };
+    assert!(matches!(client.call(request),
+        ClientReply::AgentLog(log) if log.certainty == Certainty::NoAgent));
 }

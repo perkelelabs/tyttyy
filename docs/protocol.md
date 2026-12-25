@@ -15,7 +15,7 @@ Maximum frame payload is `64 MiB`.
 ## Versioning and forward compatibility
 
 - Connections start with `Hello { major: u16, minor: u16 }`.
-- Current version: `major = 1`, `minor = 4`.
+- Current version: `major = 1`, `minor = 5`.
 - Mismatched major version is rejected with `Failed`.
 - Within a major version:
   - Unknown request tags return `Failed("unknown request")`.
@@ -31,6 +31,7 @@ Maximum frame payload is `64 MiB`.
 | `1.2` | `ProcessInfo` (holder tags 14/8, client tags 15/9) and trailing `child_pid: u32` on `Attached` |
 | `1.3` | Streams to a TCP port of the machine (client tags 20 to 23, replies 20 and 110 to 112), `Ping` and `Pong` over a network socket. The holder protocol did not change |
 | `1.4` | `Answer` (holder tag 15, client tag 18): only the terminal of the active client answers the program |
+| `1.5` | `AgentLog` and `ReadLog` (client tags 28 and 29, reply 22): the log that a coding agent writes of its conversation. The holder protocol did not change |
 
 A holder says the version of the program that started it. A front must work with each older holder
 of the same major version, because an update leaves the running holders as they are.
@@ -106,8 +107,10 @@ Requests (client -> front):
 | 22 | `StreamCredit` | `stream: u32, bytes: u32` |
 | 23 | `StreamEnd` | `stream: u32, error: Option<str>` |
 | 24 | `Pong` | (empty) |
+| 28 | `AgentLog` | `session: str, hint: str, file: str, size: u64, status: str, wait_ms: u32` |
+| 29 | `ReadLog` | `stream: u32, window: u32, session: str, file: str, from: u64, len: u64` |
 
-The tags 16, 17 and 25 to 27, and the replies 10 and 104, were in builds that were never released. Do not
+The tags 16, 17 and 25 to 27, and the replies 10, 21 and 104, were in builds that were never released. Do not
 use them again.
 
 Replies and unsolicited messages (front -> client):
@@ -124,6 +127,7 @@ Replies and unsolicited messages (front -> client):
 | 8 | `UdpReady` | no | `port: u16, key: [u8; 32]` |
 | 9 | `ProcessInfo` | no | `session: str, child_pid: u32, foreground_pid: u32, foreground_name: Option<str>, foreground_names: Vec<str>, cwd: Option<str>` |
 | 20 | `Opened` | no | `window: u32` |
+| 22 | `AgentLog` | no | `certainty: u8, agent: str, conversation: str, file: str, size: u64, status: str` |
 | 100 | `Output` | yes | `session: str, offset: u64, input_ack: u64, echo_enabled: bool, data: bytes` |
 | 101 | `EchoAck` | yes | `session: str, input_ack: u64, echo_enabled: bool` |
 | 102 | `Resync` | yes | `session: str, offset: u64, snapshot: bytes, echo_enabled: bool, size: PtySize` |
@@ -191,6 +195,36 @@ else `::1`, of the machine, for example for the web server of a program in a ses
   whole stream is over.
 - Streams need a transport that loses nothing. Over UDP the reply is `Failed("unknown request")`. They end
   with the connection.
+
+## The log of an agent
+
+Claude Code, Codex and Antigravity write each conversation to a file while they work. A client can
+show it in a better form than the terminal does. It names only the session: the front finds the file
+of the agent that runs in the foreground there, and reads no other one.
+
+`AgentLog` gives the file that the agent uses now. With `file`, `size` and `status` of the last reply it
+waits until one of them changes, or for `wait_ms` (20 seconds at most), so a client follows a log with one
+request after the other. `/clear`, a compaction or a resume can give another `file`: read that one
+from its start. The same `file` with a smaller `size` was written again.
+
+| `certainty` | |
+|---|---|
+| 0 | Sure: the process names the conversation (the state file of Claude Code for its process id, the lock that Antigravity has open, for Codex the `hint` of the client) |
+| 1 | Likely: the only conversation that fits. Compare it with the screen before showing it |
+| 2 | The conversation has no file yet |
+| 3 | Unknown: several fit, or none |
+| 4 | No agent is in the foreground |
+
+- `agent` is `claude`, `codex` or `agy`. `status` is what the agent says of itself (Claude Code: `busy`, `idle`,
+  `waiting`), else empty.
+- `file` says which file it is and has no path in it.
+- `hint` is the id of the conversation that the client reads in the status line of Codex, else empty.
+  It must be one that the process continued with `resume`, or one of its directory, or one that changed since
+  the process started.
+
+`ReadLog` opens a stream with up to `len` bytes of the `file` of the last `AgentLog` reply for the same
+`session` text. The client writes nothing to it, and `window` of its `Opened` is 0. `Failed`: the session has
+another log now, so ask again. Over UDP there is no `ReadLog`.
 
 ## Network sockets
 

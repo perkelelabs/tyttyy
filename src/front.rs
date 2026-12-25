@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
+use crate::agent_log::{AgentLog, Certainty, Finder};
 use crate::crypto;
 use crate::devices::{Device, Devices};
 use crate::holder;
@@ -257,6 +258,9 @@ struct FrontShared {
     subscribed_mask: AtomicU64,
     known_sessions: Mutex<HashSet<String>>,
     udp: Mutex<Option<Arc<UdpState>>>,
+    /// The last answer for each session, for the streams that read it.
+    logs: Mutex<HashMap<String, AgentLog>>,
+    log_waits: AtomicU64,
     stop: AtomicBool,
 }
 
@@ -557,6 +561,8 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
         subscribed_mask: AtomicU64::new(0),
         known_sessions: Mutex::new(HashSet::new()),
         udp: Mutex::new(None),
+        logs: Mutex::default(),
+        log_waits: AtomicU64::new(0),
         stop: AtomicBool::new(false),
     });
 
@@ -708,6 +714,18 @@ fn handle_stream_request(
             window,
             port,
         } => shared.streams.open_port(req_id, stream, window, port),
+        ClientRequest::ReadLog {
+            stream,
+            window,
+            session,
+            file,
+            from,
+            len,
+        } => {
+            let log = shared.logs.lock().get(&session).cloned();
+            let log = log.filter(|log| log.file == file && !file.is_empty());
+            (shared.streams).open_log(req_id, stream, window, log, from, len);
+        }
         ClientRequest::StreamData { stream, data } => shared.streams.data(stream, data),
         ClientRequest::StreamCredit { stream, bytes } => shared.streams.credit(stream, bytes),
         ClientRequest::StreamEnd { stream, error } => shared.streams.end(stream, error.is_some()),
@@ -1042,14 +1060,82 @@ fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequ
             },
             Err(msg) => shared.send_client(req_id, ClientReply::Failed(msg)),
         },
+        ClientRequest::AgentLog {
+            session,
+            hint,
+            file,
+            size,
+            status,
+            wait_ms,
+        } => {
+            if shared.log_waits.fetch_add(1, Ordering::Relaxed) >= MAX_LOG_WAITS {
+                shared.log_waits.fetch_sub(1, Ordering::Relaxed);
+                shared.send_client(req_id, ClientReply::Failed("too many logs".into()));
+                return;
+            }
+            let shared = shared.clone();
+            thread::spawn(move || {
+                let wait = Duration::from_millis(wait_ms.into()).min(MAX_LOG_WAIT);
+                let known =
+                    |log: &AgentLog| log.file == file && log.size == size && log.status == status;
+                let reply = match wait_log(&shared, &session, &hint, wait, known) {
+                    Ok(log) => ClientReply::AgentLog(log),
+                    Err(msg) => ClientReply::Failed(msg),
+                };
+                shared.log_waits.fetch_sub(1, Ordering::Relaxed);
+                shared.send_client(req_id, reply);
+            });
+        }
         // Only over a transport without streams.
-        ClientRequest::OpenPort { .. } => {
+        ClientRequest::OpenPort { .. } | ClientRequest::ReadLog { .. } => {
             shared.send_client(req_id, ClientReply::Failed(UNKNOWN_REQUEST.into()));
         }
         ClientRequest::StreamData { .. }
         | ClientRequest::StreamCredit { .. }
         | ClientRequest::StreamEnd { .. }
         | ClientRequest::Pong => {}
+    }
+}
+
+const MAX_LOG_WAITS: u64 = 64;
+const MAX_LOG_WAIT: Duration = Duration::from_secs(20);
+/// How often the size of a log is read, and how often the agent is asked which log it has.
+const LOG_LOOK: Duration = Duration::from_millis(100);
+const LOG_FIND: Duration = Duration::from_millis(1500);
+
+/// The log of the agent in a session, when it is not `known` any more or after `wait`.
+fn wait_log(
+    shared: &Arc<FrontShared>,
+    session: &str,
+    hint: &str,
+    wait: Duration,
+    known: impl Fn(&AgentLog) -> bool,
+) -> Result<AgentLog, String> {
+    let until = Instant::now() + wait;
+    let mut finder = Finder::default();
+    loop {
+        let link = shared.get_or_connect(session)?;
+        let info = link.call(HolderRequest::ProcessInfo);
+        let leader = match info.map_err(|err| err.to_string())? {
+            HolderReply::ProcessInfo { foreground_pid, .. } => foreground_pid,
+            HolderReply::Failed(msg) => return Err(msg),
+            _ => return Err("unexpected process info reply".into()),
+        };
+        let mut log = finder.find(leader, hint);
+        shared.logs.lock().insert(session.to_owned(), log.clone());
+        let found = Instant::now();
+        loop {
+            // A log that is not there is no news either.
+            let news = !known(&log);
+            if news || Instant::now() >= until || shared.stop.load(Ordering::Relaxed) {
+                return Ok(log);
+            }
+            thread::sleep(LOG_LOOK);
+            let gone = log.certainty != Certainty::Empty && !log.file.is_empty() && !log.refresh();
+            if gone || found.elapsed() >= LOG_FIND {
+                break;
+            }
+        }
     }
 }
 
