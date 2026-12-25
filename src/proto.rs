@@ -229,7 +229,14 @@ pub(crate) fn read_frame_header(
     r.read_exact(&mut header)?;
     let tag = header[0];
     let req_id = u64::from_le_bytes(header[1..].try_into().unwrap());
-    Ok(Some((RawFrame { tag, req_id, body: Vec::new() }, payload_len - 9)))
+    Ok(Some((
+        RawFrame {
+            tag,
+            req_id,
+            body: Vec::new(),
+        },
+        payload_len - 9,
+    )))
 }
 
 #[cfg(not(target_vendor = "apple"))]

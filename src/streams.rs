@@ -75,7 +75,11 @@ impl Registry {
         if self.live.len() >= MAX_STREAMS {
             return Err("too many streams");
         }
-        if self.open.get(&stream.id).is_some_and(|old| !old.flow.ended()) {
+        if self
+            .open
+            .get(&stream.id)
+            .is_some_and(|old| !old.flow.ended())
+        {
             return Err("the stream is open already");
         }
         self.live.push(Arc::downgrade(stream));
@@ -125,7 +129,11 @@ impl Streams {
     fn remove(&self, stream: &Arc<Stream>) {
         let mut registry = self.registry.lock();
         // The client can use the number again.
-        if registry.open.get(&stream.id).is_some_and(|now| Arc::ptr_eq(now, stream)) {
+        if registry
+            .open
+            .get(&stream.id)
+            .is_some_and(|now| Arc::ptr_eq(now, stream))
+        {
             registry.open.remove(&stream.id);
         }
     }
@@ -253,7 +261,10 @@ impl Streams {
             }
         };
         let failed = error.is_some();
-        let reply = ClientReply::StreamEnd { stream: stream.id, error };
+        let reply = ClientReply::StreamEnd {
+            stream: stream.id,
+            error,
+        };
         if self.out.push_stream(&stream.flow, 0, reply) {
             if failed {
                 stream.close();
@@ -300,7 +311,10 @@ impl Streams {
         let mut buf = Vec::with_capacity(CHUNK);
         loop {
             let mut state = stream.state.lock();
-            while state.inbox.is_empty() && !stream.flow.input_ended.load(Ordering::Relaxed) && !state.closed {
+            while state.inbox.is_empty()
+                && !stream.flow.input_ended.load(Ordering::Relaxed)
+                && !state.closed
+            {
                 stream.changed.wait(&mut state);
             }
             if state.closed {
@@ -315,7 +329,10 @@ impl Streams {
             drop(state);
             if let Err(err) = to.write_all(&buf) {
                 // Preserve already queued replies, but never grant credit for discarded input.
-                let reply = ClientReply::StreamEnd { stream: stream.id, error: Some(err.to_string()) };
+                let reply = ClientReply::StreamEnd {
+                    stream: stream.id,
+                    error: Some(err.to_string()),
+                };
                 self.out.push_stream(&stream.flow, 0, reply);
                 stream.close();
                 self.remove(stream);
@@ -323,7 +340,10 @@ impl Streams {
             }
             taken += n as u32;
             if taken >= WINDOW / 4 {
-                let reply = ClientReply::StreamCredit { stream: stream.id, bytes: taken };
+                let reply = ClientReply::StreamCredit {
+                    stream: stream.id,
+                    bytes: taken,
+                };
                 if !self.out.push_stream(&stream.flow, 0, reply) {
                     return;
                 }
@@ -358,7 +378,10 @@ mod tests {
         out.push_stream(
             &stream.flow,
             0,
-            ClientReply::StreamCredit { stream: 7, bytes: WINDOW },
+            ClientReply::StreamCredit {
+                stream: 7,
+                bytes: WINDOW,
+            },
         );
         streams.data(7, vec![2]);
         assert!(stream.state.lock().inbox.is_empty());
@@ -366,7 +389,13 @@ mod tests {
         out.close();
         assert!(matches!(
             out.next(),
-            Some((0, ClientReply::StreamEnd { stream: 7, error: Some(_) }))
+            Some((
+                0,
+                ClientReply::StreamEnd {
+                    stream: 7,
+                    error: Some(_)
+                }
+            ))
         ));
         assert!(out.next().is_none());
     }
@@ -400,21 +429,33 @@ mod tests {
         out.push_stream(
             &old.flow,
             0,
-            ClientReply::StreamEnd { stream: 7, error: None },
+            ClientReply::StreamEnd {
+                stream: 7,
+                error: None,
+            },
         );
         let new = register(&streams);
         assert!(!out.push_stream(
             &old.flow,
             0,
-            ClientReply::StreamEnd { stream: 7, error: Some("late".into()) },
+            ClientReply::StreamEnd {
+                stream: 7,
+                error: Some("late".into())
+            },
         ));
         assert!(out.push_stream(
             &old.flow,
             0,
-            ClientReply::StreamCredit { stream: 7, bytes: 42 },
+            ClientReply::StreamCredit {
+                stream: 7,
+                bytes: 42
+            },
         ));
         out.close();
-        assert!(matches!(out.next(), Some((0, ClientReply::StreamEnd { error: None, .. }))));
+        assert!(matches!(
+            out.next(),
+            Some((0, ClientReply::StreamEnd { error: None, .. }))
+        ));
         assert!(out.next().is_none());
         streams.close_all();
         assert!(old.state.lock().closed);
@@ -452,7 +493,10 @@ mod tests {
         streams.end(7, false);
         streams.input(&stream, client);
         out.close();
-        assert!(matches!(out.next(), Some((0, ClientReply::StreamEnd { error: Some(_), .. }))));
+        assert!(matches!(
+            out.next(),
+            Some((0, ClientReply::StreamEnd { error: Some(_), .. }))
+        ));
         assert!(out.next().is_none());
     }
 

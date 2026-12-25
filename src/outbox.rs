@@ -29,8 +29,7 @@ pub(crate) struct Flow {
 impl Flow {
     pub fn ended(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
-            || (self.input_ended.load(Ordering::SeqCst)
-                && self.output_ended.load(Ordering::SeqCst))
+            || (self.input_ended.load(Ordering::SeqCst) && self.output_ended.load(Ordering::SeqCst))
     }
 
     pub fn take(&self, n: usize) -> bool {
@@ -38,7 +37,9 @@ impl Flow {
             return false;
         };
         self.allowed
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(n))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(n)
+            })
             .is_ok()
     }
 }
@@ -104,12 +105,18 @@ pub struct Outbox {
 fn size(reply: &ClientReply) -> usize {
     match reply {
         ClientReply::StreamData { data, .. } => data.len(),
-        ClientReply::Output { session, data, .. }
-        | ClientReply::History { session, data } => session.len() + data.len(),
-        ClientReply::Resync { session, snapshot, .. } => session.len() + snapshot.len(),
-        ClientReply::Attached { session, snapshot, replay, .. } => {
-            session.len() + snapshot.as_ref().map_or(0, Vec::len) + replay.len()
+        ClientReply::Output { session, data, .. } | ClientReply::History { session, data } => {
+            session.len() + data.len()
         }
+        ClientReply::Resync {
+            session, snapshot, ..
+        } => session.len() + snapshot.len(),
+        ClientReply::Attached {
+            session,
+            snapshot,
+            replay,
+            ..
+        } => session.len() + snapshot.as_ref().map_or(0, Vec::len) + replay.len(),
         ClientReply::StreamCredit { .. } | ClientReply::Opened { .. } | ClientReply::Ok => 0,
         _ => reply.encode().1.len(),
     }
@@ -123,7 +130,12 @@ impl Outbox {
             self.changed.wait(&mut state);
         }
         if !state.closed {
-            state.first.push(Message { id: req_id, reply, bytes, flow: None });
+            state.first.push(Message {
+                id: req_id,
+                reply,
+                bytes,
+                flow: None,
+            });
             self.changed.notify_all();
         }
     }
@@ -132,7 +144,12 @@ impl Outbox {
     pub fn try_ping(&self) {
         let mut state = self.state.lock();
         if !state.closed && !state.first.full(0, MAX_FIRST) {
-            state.first.push(Message { id: 0, reply: ClientReply::Ping, bytes: 0, flow: None });
+            state.first.push(Message {
+                id: 0,
+                reply: ClientReply::Ping,
+                bytes: 0,
+                flow: None,
+            });
             self.changed.notify_all();
         }
     }
@@ -171,7 +188,12 @@ impl Outbox {
             }
             flow.output_ended.store(true, Ordering::SeqCst);
         }
-        state.bulk.push(Message { id, reply, bytes, flow: Some(flow.clone()) });
+        state.bulk.push(Message {
+            id,
+            reply,
+            bytes,
+            flow: Some(flow.clone()),
+        });
         self.changed.notify_all();
         true
     }
@@ -231,7 +253,10 @@ mod tests {
     use super::*;
 
     fn data(stream: u32) -> ClientReply {
-        ClientReply::StreamData { stream, data: vec![0; 10] }
+        ClientReply::StreamData {
+            stream,
+            data: vec![0; 10],
+        }
     }
 
     #[test]
@@ -242,7 +267,10 @@ mod tests {
         out.push_stream(
             &old,
             0,
-            ClientReply::StreamData { stream: 2, data: vec![0; MAX_BULK - 10] },
+            ClientReply::StreamData {
+                stream: 2,
+                data: vec![0; MAX_BULK - 10],
+            },
         );
         let blocked = {
             let (out, old) = (out.clone(), old.clone());
@@ -252,7 +280,10 @@ mod tests {
         assert!(!blocked.join().unwrap());
         assert_eq!(out.state.lock().bulk.bytes, 10);
         out.close();
-        assert!(matches!(out.next(), Some((0, ClientReply::StreamData { stream: 1, .. }))));
+        assert!(matches!(
+            out.next(),
+            Some((0, ClientReply::StreamData { stream: 1, .. }))
+        ));
         assert!(out.next().is_none());
     }
 
@@ -279,7 +310,14 @@ mod tests {
         }
         out.push_stream(&flow, 42, ClientReply::Opened { window: 10 });
         out.push_stream(&flow, 0, data(1));
-        out.push_stream(&flow, 0, ClientReply::StreamCredit { stream: 1, bytes: 5 });
+        out.push_stream(
+            &flow,
+            0,
+            ClientReply::StreamCredit {
+                stream: 1,
+                bytes: 5,
+            },
+        );
         out.close();
         for _ in 0..MAX_AHEAD {
             assert!(matches!(out.next(), Some((_, ClientReply::Ok))));
@@ -288,8 +326,14 @@ mod tests {
         assert!(flow.take(10));
         assert!(!flow.take(1));
         assert!(matches!(out.next(), Some((_, ClientReply::Ok))));
-        assert!(matches!(out.next(), Some((0, ClientReply::StreamData { .. }))));
-        assert!(matches!(out.next(), Some((0, ClientReply::StreamCredit { .. }))));
+        assert!(matches!(
+            out.next(),
+            Some((0, ClientReply::StreamData { .. }))
+        ));
+        assert!(matches!(
+            out.next(),
+            Some((0, ClientReply::StreamCredit { .. }))
+        ));
         assert!(flow.take(5));
         assert!(!flow.take(1));
     }

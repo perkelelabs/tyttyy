@@ -50,23 +50,40 @@ struct Guard {
 pub fn run(config: Config) -> io::Result<()> {
     let guard = if config.check_identity {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
-            return Err(io::Error::other("cannot verify the local proxy on this platform"));
+            return Err(io::Error::other(
+                "cannot verify the local proxy on this platform",
+            ));
         }
         #[cfg(target_os = "macos")]
-        eprintln!("tyttyy: WARNING: macOS cannot distinguish connections from other local users. They can supply a false PROXY header. Use only on a trusted Mac.");
-        if config.owner.as_deref().is_some_and(|s| !crate::tailscale::valid_login(s)) {
+        eprintln!(
+            "tyttyy: WARNING: macOS cannot distinguish connections from other local users. They can supply a false PROXY header. Use only on a trusted Mac."
+        );
+        if config
+            .owner
+            .as_deref()
+            .is_some_and(|s| !crate::tailscale::valid_login(s))
+        {
             return Err(io::Error::other("invalid --owner"));
         }
         let tailscale = Tailscale::new(config.tailscaled);
         let (user_id, owner) = wait_for_owner(&tailscale, config.owner)?;
         let devices = Devices::new(config.devices, config.devices_file, paths::devices_file());
         eprintln!("tyttyy: who gets in, of {owner}: {}", devices.describe());
-        Some(Arc::new(Guard { owner, user_id, devices, tailscale }))
+        Some(Arc::new(Guard {
+            owner,
+            user_id,
+            devices,
+            tailscale,
+        }))
     } else {
         if config.owner.is_some() || !config.devices.is_empty() || config.devices_file.is_some() {
-            return Err(io::Error::other("--no-identity-check cannot enforce owner or device restrictions"));
+            return Err(io::Error::other(
+                "--no-identity-check cannot enforce owner or device restrictions",
+            ));
         }
-        eprintln!("tyttyy: WARNING: --no-identity-check is for tests only. Anyone who can reach 127.0.0.1 gets in.");
+        eprintln!(
+            "tyttyy: WARNING: --no-identity-check is for tests only. Anyone who can reach 127.0.0.1 gets in."
+        );
         None
     };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, config.port))?;
@@ -110,12 +127,18 @@ pub fn run(config: Config) -> io::Result<()> {
 }
 
 /// The owner is the user of this device. `tailscaled` can start later than this program.
-fn wait_for_owner(tailscale: &Tailscale, configured: Option<String>) -> io::Result<(Option<u64>, String)> {
+fn wait_for_owner(
+    tailscale: &Tailscale,
+    configured: Option<String>,
+) -> io::Result<(Option<u64>, String)> {
     let mut told = false;
     loop {
         match tailscale.own_login(Tailscale::deadline()) {
             Ok(Some((id, login))) => {
-                if configured.as_ref().is_some_and(|name| !name.eq_ignore_ascii_case(&login)) {
+                if configured
+                    .as_ref()
+                    .is_some_and(|name| !name.eq_ignore_ascii_case(&login))
+                {
                     return Err(io::Error::other("--owner does not match the local user"));
                 }
                 return Ok((Some(id), login));
@@ -145,9 +168,11 @@ struct Ticket(Counter);
 
 impl Counter {
     fn enter(&self, most: usize) -> Option<Ticket> {
-        self.0.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
-            (n < most).then(|| n + 1)
-        }).ok()?;
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+                (n < most).then(|| n + 1)
+            })
+            .ok()?;
         Some(Ticket(self.clone()))
     }
 }
@@ -173,8 +198,12 @@ impl Guard {
             return Err(io::Error::other("the local owner changed"));
         }
         let checked = match &device.login {
-            Some(login) if login.eq_ignore_ascii_case(&self.owner)
-                && self.user_id.is_none_or(|id| id == device.user_id) => self.devices.check(&device),
+            Some(login)
+                if login.eq_ignore_ascii_case(&self.owner)
+                    && self.user_id.is_none_or(|id| id == device.user_id) =>
+            {
+                self.devices.check(&device)
+            }
             Some(_) => Err(io::Error::other("it is of another user")),
             None => Err(io::Error::other("it has no user")),
         };
@@ -203,7 +232,12 @@ pub(crate) fn trusted_uid(uid: u32) -> io::Result<()> {
     {
         // Unmapped users can all appear under the same configurable UID.
         let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid")?;
-        if overflow.trim().parse::<u32>().ok().is_none_or(|value| value == uid) {
+        if overflow
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .is_none_or(|value| value == uid)
+        {
             return Err(io::Error::other("ambiguous local user"));
         }
     }
@@ -242,7 +276,10 @@ fn check_sender(stream: &TcpStream) -> io::Result<u64> {
         udata: std::ptr::null_mut(),
     };
     let mut event = change;
-    let now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: both descriptors and the single input and output entries live through the call.
     let n = unsafe { libc::kevent(queue.as_raw_fd(), &change, 1, &mut event, 1, &now) };
     if n < 0 {
@@ -278,7 +315,9 @@ fn check_sender(stream: &TcpStream) -> io::Result<u64> {
 fn sender_of(table: impl io::BufRead, peer: SocketAddr, own: SocketAddr) -> io::Result<(u32, u64)> {
     let bad = || io::Error::other("no unique established proxy socket");
     let written = |address: SocketAddr| {
-        let SocketAddr::V4(address) = address else { return Err(bad()) };
+        let SocketAddr::V4(address) = address else {
+            return Err(bad());
+        };
         if !address.ip().is_loopback() {
             return Err(bad());
         }
@@ -351,7 +390,9 @@ fn read_header(from: &mut impl Read) -> io::Result<SocketAddr> {
             return Err(bad("short PROXY extension"));
         };
         let size = usize::from(u16::from_be_bytes([*hi, *lo]));
-        tlvs = data.get(size..).ok_or_else(|| bad("short PROXY extension"))?;
+        tlvs = data
+            .get(size..)
+            .ok_or_else(|| bad("short PROXY extension"))?;
     }
     let source = if fixed == 12 {
         let ip: [u8; 4] = rest[..4].try_into().unwrap();
@@ -360,7 +401,9 @@ fn read_header(from: &mut impl Read) -> io::Result<SocketAddr> {
         let ip: [u8; 16] = rest[..16].try_into().unwrap();
         SocketAddr::new(Ipv6Addr::from(ip).to_canonical(), port(32))
     };
-    if source.port() == 0 || source.ip().is_unspecified() || source.ip().is_loopback()
+    if source.port() == 0
+        || source.ip().is_unspecified()
+        || source.ip().is_loopback()
         || source.ip().is_multicast()
     {
         return Err(bad("invalid proxy source"));
@@ -464,7 +507,11 @@ mod tests {
         let ip = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
         let row = format!("1: {ip:08X}:0001 {ip:08X}:0002 01 a b c 0 0 123\n");
         assert_eq!(sender_of(row.as_bytes(), peer, own).unwrap(), (0, 123));
-        for bad in [row.replace(" 01 ", " 06 "), row.replace("123", "0"), row.repeat(2)] {
+        for bad in [
+            row.replace(" 01 ", " 06 "),
+            row.replace("123", "0"),
+            row.repeat(2),
+        ] {
             assert!(sender_of(bad.as_bytes(), peer, own).is_err());
         }
         let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid").unwrap();

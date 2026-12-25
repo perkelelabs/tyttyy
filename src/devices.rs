@@ -30,12 +30,17 @@ pub struct Devices {
 
 impl Devices {
     pub fn new(fixed: Vec<String>, named: Option<PathBuf>, usual: Option<PathBuf>) -> Self {
-        Self { file: named.or(usual), fixed }
+        Self {
+            file: named.or(usual),
+            fixed,
+        }
     }
 
     fn entries(&self) -> io::Result<Vec<String>> {
         let path = self.file.as_ref().ok_or_else(|| {
-            io::Error::other("set --devices /path/to/tyttyy/devices and add one Tailscale device ID per line")
+            io::Error::other(
+                "set --devices /path/to/tyttyy/devices and add one Tailscale device ID per line",
+            )
         })?;
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -101,11 +106,14 @@ impl Devices {
 
 pub(crate) fn valid_entry(entry: &str) -> bool {
     let entry = entry.strip_suffix('.').unwrap_or(entry);
-    entry.len() <= 253 && entry.split('.').all(|part| {
-        !part.is_empty() && part.len() <= 63
-            && !part.starts_with('-') && !part.ends_with('-')
-            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
+    entry.len() <= 253
+        && entry.split('.').all(|part| {
+            !part.is_empty()
+                && part.len() <= 63
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 /// One device in each line. A `#` starts a comment.

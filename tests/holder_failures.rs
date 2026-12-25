@@ -65,7 +65,9 @@ fn failed_handoff_keeps_the_pty_and_its_writer() {
     }
     let (mut writer, _) = holder::connect_holder(&path).unwrap();
     assert_eq!(writer.read_timeout().unwrap(), None);
-    writer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    writer
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let (tag, body) = HolderRequest::Attach {
         role: Role::Writer,
         from_offset: 0,

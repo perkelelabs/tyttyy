@@ -147,7 +147,11 @@ fn watch_peer(shared: Arc<FrontShared>, socket: Arc<TcpStream>, every: Duration)
         if minor.is_some_and(|m| u64::from(m) < PING_MINOR) {
             continue;
         }
-        let idle = if minor.is_none() { started.elapsed() } else { shared.peer.heard.lock().elapsed() };
+        let idle = if minor.is_none() {
+            started.elapsed()
+        } else {
+            shared.peer.heard.lock().elapsed()
+        };
         if idle >= every.saturating_mul(3) {
             // Both the reader and the writer can be blocked on a silent peer.
             let _ = socket.shutdown(Shutdown::Both);
@@ -565,7 +569,11 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
     let mut r = BufReader::new(Heard(reader, shared.peer.clone()));
     let mut need_hello = network;
     loop {
-        let limit = if need_hello { 4096 } else { crate::proto::MAX_FRAME };
+        let limit = if need_hello {
+            4096
+        } else {
+            crate::proto::MAX_FRAME
+        };
         let Ok(Some((mut frame, size))) = crate::proto::read_frame_header(&mut r, limit) else {
             break;
         };
@@ -594,16 +602,21 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
                     need_hello = false;
                 }
                 ClientRequest::Hello { .. } => {
-                    shared.send_stdio_only(frame.req_id, ClientReply::Failed("invalid Hello".into()));
+                    shared
+                        .send_stdio_only(frame.req_id, ClientReply::Failed("invalid Hello".into()));
                     continue;
                 }
                 _ if need_hello => {
-                    shared.send_stdio_only(frame.req_id, ClientReply::Failed("expected Hello".into()));
+                    shared.send_stdio_only(
+                        frame.req_id,
+                        ClientReply::Failed("expected Hello".into()),
+                    );
                     continue;
                 }
                 // UDP roaming belongs to the SSH transport. Keep listen tied to this TCP peer.
                 ClientRequest::OpenUdp { .. } => {
-                    shared.send_stdio_only(frame.req_id, ClientReply::Failed(UNKNOWN_REQUEST.into()));
+                    shared
+                        .send_stdio_only(frame.req_id, ClientReply::Failed(UNKNOWN_REQUEST.into()));
                     continue;
                 }
                 _ => {}
@@ -1237,8 +1250,12 @@ mod tests {
         write_frame(&mut bytes, 3, 2, &[]).unwrap();
         let mut r = bytes.as_slice();
         let (mut frame, size) = crate::proto::read_frame_header(&mut r, crate::proto::MAX_FRAME)
-            .unwrap().unwrap();
-        assert_eq!(read_request_body(&mut r, &mut frame, size).unwrap(), Some(7));
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            read_request_body(&mut r, &mut frame, size).unwrap(),
+            Some(7)
+        );
         assert_eq!(frame.body.len(), 8);
         assert_eq!(read_frame(&mut r).unwrap().unwrap().req_id, 2);
     }

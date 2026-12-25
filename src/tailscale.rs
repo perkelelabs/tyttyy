@@ -36,8 +36,10 @@ impl Tailscale {
 
         // A full Unix accept queue must not block an admission worker.
         let fd = net::socket_with(
-            AddressFamily::UNIX, SocketType::STREAM,
-            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, None,
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
         )?;
         net::connect(&fd, &SocketAddrUnix::new(socket)?)?;
         let stream = UnixStream::from(fd);
@@ -51,11 +53,17 @@ impl Tailscale {
     }
 
     fn ask(&self, path: &str, _command: &[&str], deadline: Instant) -> io::Result<Json> {
-        let socket = self.socket.clone()
+        let socket = self
+            .socket
+            .clone()
             .or_else(|| SOCKETS.iter().map(PathBuf::from).find(|path| path.exists()));
         let Some(socket) = socket else {
             #[cfg(target_os = "macos")]
-            return ask_app("/Applications/Tailscale.app/Contents/MacOS/Tailscale", _command, deadline);
+            return ask_app(
+                "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                _command,
+                deadline,
+            );
             #[cfg(not(target_os = "macos"))]
             return Err(io::Error::other("no tailscaled socket"));
         };
@@ -77,7 +85,11 @@ impl Tailscale {
     }
 
     pub fn own_login(&self, deadline: Instant) -> io::Result<Option<(u64, String)>> {
-        let status = self.ask("status?peers=false", &["status", "--json", "--peers=false"], deadline)?;
+        let status = self.ask(
+            "status?peers=false",
+            &["status", "--json", "--peers=false"],
+            deadline,
+        )?;
         owner(&status)
     }
 
@@ -97,7 +109,8 @@ impl Tailscale {
 }
 
 fn left(deadline: Instant) -> io::Result<Duration> {
-    deadline.checked_duration_since(Instant::now())
+    deadline
+        .checked_duration_since(Instant::now())
         .filter(|t| !t.is_zero())
         .ok_or_else(|| io::ErrorKind::TimedOut.into())
 }
@@ -170,14 +183,17 @@ fn response(answer: &[u8]) -> io::Result<Json> {
     let mut length = false;
     for line in lines {
         let (key, value) = line.split_once(':').ok_or_else(invalid)?;
-        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || value.contains(['\n', '\r', '\0']) || key.eq_ignore_ascii_case("transfer-encoding")
+        if key.is_empty()
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || value.contains(['\n', '\r', '\0'])
+            || key.eq_ignore_ascii_case("transfer-encoding")
         {
             return Err(invalid());
         }
         if key.eq_ignore_ascii_case("content-length") {
             let value = value.trim_matches([' ', '\t']);
-            if length || !value.bytes().all(|b| b.is_ascii_digit())
+            if length
+                || !value.bytes().all(|b| b.is_ascii_digit())
                 || value.parse::<usize>().ok() != Some(body.len())
             {
                 return Err(invalid());
@@ -192,9 +208,14 @@ fn tagged(node: &Json) -> io::Result<bool> {
     match node.get("Tags") {
         None => Ok(false),
         Some(Json::Plain(v)) if v == "null" => Ok(false),
-        Some(Json::List(tags)) if tags.iter().all(|tag| {
-            tag.text().is_some_and(|s| s.starts_with("tag:") && s.len() > 4)
-        }) => Ok(!tags.is_empty()),
+        Some(Json::List(tags))
+            if tags.iter().all(|tag| {
+                tag.text()
+                    .is_some_and(|s| s.starts_with("tag:") && s.len() > 4)
+            }) =>
+        {
+            Ok(!tags.is_empty())
+        }
         _ => Err(invalid()),
     }
 }
@@ -207,7 +228,10 @@ fn user_id(node: &Json, key: &str) -> io::Result<u64> {
 }
 
 fn login(user: &Json, id: u64) -> io::Result<String> {
-    let name = user.get("LoginName").and_then(Json::text).ok_or_else(invalid)?;
+    let name = user
+        .get("LoginName")
+        .and_then(Json::text)
+        .ok_or_else(invalid)?;
     if user_id(user, "ID")? != id || !valid_login(name) {
         return Err(invalid());
     }
@@ -215,7 +239,8 @@ fn login(user: &Json, id: u64) -> io::Result<String> {
 }
 
 pub fn valid_login(name: &str) -> bool {
-    !name.is_empty() && !name.eq_ignore_ascii_case("tagged-devices")
+    !name.is_empty()
+        && !name.eq_ignore_ascii_case("tagged-devices")
         && !name.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
@@ -228,14 +253,21 @@ fn owner(status: &Json) -> io::Result<Option<(u64, String)>> {
         return Ok(None);
     }
     let id = user_id(own, "UserID")?;
-    let user = status.get("User").and_then(|users| users.get(&id.to_string())).ok_or_else(invalid)?;
+    let user = status
+        .get("User")
+        .and_then(|users| users.get(&id.to_string()))
+        .ok_or_else(invalid)?;
     Ok(Some((id, login(user, id)?)))
 }
 
 fn device(whois: &Json, address: SocketAddr) -> io::Result<Device> {
     let node = whois.get("Node").ok_or_else(invalid)?;
-    let text = |key: &str| node.get(key).and_then(Json::text)
-        .filter(|s| crate::devices::valid_entry(s)).ok_or_else(invalid);
+    let text = |key: &str| {
+        node.get(key)
+            .and_then(Json::text)
+            .filter(|s| crate::devices::valid_entry(s))
+            .ok_or_else(invalid)
+    };
     let id = text("StableID")?;
     let name = text("Name")?;
     if id.contains('.') {
@@ -247,7 +279,9 @@ fn device(whois: &Json, address: SocketAddr) -> io::Result<Device> {
     let ip = address.ip();
     let host = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
     if !addresses.iter().any(|a| a.text() == Some(host.as_str()))
-        || node.get("Expired").is_some_and(|v| !matches!(v, Json::Plain(p) if p == "false"))
+        || node
+            .get("Expired")
+            .is_some_and(|v| !matches!(v, Json::Plain(p) if p == "false"))
     {
         return Err(invalid());
     }
@@ -258,7 +292,12 @@ fn device(whois: &Json, address: SocketAddr) -> io::Result<Device> {
         let profile = whois.get("UserProfile").ok_or_else(invalid)?;
         Some(login(profile, user_id)?)
     };
-    Ok(Device { name: name.into(), id: id.into(), login, user_id })
+    Ok(Device {
+        name: name.into(),
+        id: id.into(),
+        login,
+        user_id,
+    })
 }
 
 #[cfg(test)]
@@ -305,7 +344,10 @@ mod tests {
         for script in ["exec sleep 10", "printf '{}'; exec 1>&-; exec sleep 10"] {
             let start = Instant::now();
             let err = run(script, Duration::from_millis(200)).unwrap_err();
-            assert!(matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock));
+            assert!(matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ));
             assert!(start.elapsed() < WAIT);
         }
     }
@@ -313,7 +355,10 @@ mod tests {
     #[test]
     fn owner_must_be_live_and_consistent() {
         let status = r#"{"BackendState":"Running","Self":{"UserID":42,"Tags":null},"User":{"42":{"ID":42,"LoginName":"me"}}}"#;
-        assert_eq!(owner(&Json::parse(status).unwrap()).unwrap(), Some((42, "me".to_owned())));
+        assert_eq!(
+            owner(&Json::parse(status).unwrap()).unwrap(),
+            Some((42, "me".to_owned()))
+        );
         for bad in [
             status.replace("Running", "Stopped"),
             status.replace("\"me\"", "\"Tagged-Devices\""),

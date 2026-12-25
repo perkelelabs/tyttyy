@@ -504,16 +504,17 @@ pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
 
     let _ = std::fs::remove_file(&tmp_sock_path);
     let reader_shared = shared.clone();
-    let reader_handle = match thread::Builder::new().spawn(move || pty_reader_loop(reader_shared, wake_rx)) {
-        Ok(handle) => handle,
-        Err(err) => {
-            let _ = std::fs::remove_file(&sock_path);
-            if let Some(fd) = cfg.ready_fd {
-                pty::notify_ready(fd, &format!("PTY reader: {err}"));
+    let reader_handle =
+        match thread::Builder::new().spawn(move || pty_reader_loop(reader_shared, wake_rx)) {
+            Ok(handle) => handle,
+            Err(err) => {
+                let _ = std::fs::remove_file(&sock_path);
+                if let Some(fd) = cfg.ready_fd {
+                    pty::notify_ready(fd, &format!("PTY reader: {err}"));
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
-    };
+        };
     if let Some(fd) = cfg.ready_fd {
         pty::notify_ready(fd, "ok");
     }

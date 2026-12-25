@@ -476,7 +476,8 @@ impl Drop for RemoteFront {
 }
 
 fn retryable(req: &ClientRequest) -> bool {
-    matches!(req,
+    matches!(
+        req,
         ClientRequest::Hello { .. }
             | ClientRequest::Sessions
             | ClientRequest::Attach { .. }
@@ -914,8 +915,13 @@ mod tests {
             size: Default::default(),
             tags: vec![],
         }));
-        assert!(!retryable(&ClientRequest::Kill { session: "test".into(), signal: 15 }));
-        assert!(!retryable(&ClientRequest::Forget { session: "test".into() }));
+        assert!(!retryable(&ClientRequest::Kill {
+            session: "test".into(),
+            signal: 15
+        }));
+        assert!(!retryable(&ClientRequest::Forget {
+            session: "test".into()
+        }));
         assert!(retryable(&ClientRequest::Sessions));
     }
 }

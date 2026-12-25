@@ -32,7 +32,10 @@ struct Dir(PathBuf);
 impl Dir {
     fn new() -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = PathBuf::from(format!("/tmp/ptl-{}-{n}", tyttyy::paths::generate_session_id()));
+        let path = PathBuf::from(format!(
+            "/tmp/ptl-{}-{n}",
+            tyttyy::paths::generate_session_id()
+        ));
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -88,7 +91,11 @@ fn fake_tailscaled(dir: &Path, own_tags: &str) -> PathBuf {
                 )
             };
             let body = if line.contains("/status?") {
-                let owner = if state.join("changed").exists() { "new@example.com" } else { OWNER };
+                let owner = if state.join("changed").exists() {
+                    "new@example.com"
+                } else {
+                    OWNER
+                };
                 format!(
                     r#"{{"BackendState":"Running","Self":{{"UserID":42,"Tags":{own_tags}}},"User":{{"42":{{"ID":42,"LoginName":"{owner}"}}}}}}"#
                 )
@@ -375,9 +382,17 @@ fn identity_changes_and_equal_names_with_different_ids_are_refused() {
     let dir = Dir::new();
     let listener = Listener::open(&dir.0);
     let status = Command::new(NEW)
-        .args(["listen", "--port", "0", "--owner", "new@example.com", "--tailscaled"])
+        .args([
+            "listen",
+            "--port",
+            "0",
+            "--owner",
+            "new@example.com",
+            "--tailscaled",
+        ])
         .arg(dir.0.join("tailscaled.sock"))
-        .status().unwrap();
+        .status()
+        .unwrap();
     assert!(!status.success());
     std::fs::write(dir.0.join("config/tyttyy/devices"), "box1\nbox6\n").unwrap();
     assert!(is_refused(listener.device(6)));
@@ -458,7 +473,14 @@ fn a_front_checks_the_list_before_serving_queued_requests() {
     std::fs::write(&file, "box1\n").unwrap();
     let output = Command::new(NEW)
         .env("TYTTYY_STATE_DIR", &dir.0)
-        .args(["serve", "--socket", "--peer-id", "n5CNTRL", "--peer-name", "box5.tail."])
+        .args([
+            "serve",
+            "--socket",
+            "--peer-id",
+            "n5CNTRL",
+            "--peer-name",
+            "box5.tail.",
+        ])
         .arg("--devices")
         .arg(&file)
         .output()
@@ -522,7 +544,9 @@ fn a_full_log_cannot_delay_revocation_of_a_command_line_device() {
     std::fs::write(&file, "").unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let (tcp, _) = listener.accept().unwrap();
     let (mut log, unread) = UnixStream::pair().unwrap();
     log.set_nonblocking(true).unwrap();
@@ -531,7 +555,14 @@ fn a_full_log_cannot_delay_revocation_of_a_command_line_device() {
     log.set_nonblocking(false).unwrap();
     let mut child = Command::new(NEW)
         .env("TYTTYY_STATE_DIR", &dir.0)
-        .args(["serve", "--socket", "--peer-id", "n5CNTRL", "--peer-name", "box5.tail."])
+        .args([
+            "serve",
+            "--socket",
+            "--peer-id",
+            "n5CNTRL",
+            "--peer-name",
+            "box5.tail.",
+        ])
         .args(["--device", "box5", "--devices"])
         .arg(&file)
         .stdin(OwnedFd::from(tcp.try_clone().unwrap()))
@@ -613,8 +644,15 @@ fn the_check_cannot_be_left_out_by_accident() {
         vec!["--no-identity-check", "--owner", OWNER],
         vec!["--no-identity-check", "--devices", "devices"],
     ] {
-        assert!(!Command::new(NEW).args(["listen", "--port", "0"])
-            .args(args).output().unwrap().status.success());
+        assert!(
+            !Command::new(NEW)
+                .args(["listen", "--port", "0"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
     }
 }
 
@@ -625,8 +663,14 @@ fn unchecked_tests_are_local_warn_and_still_refuse_udp() {
     assert!(listener.logs("WARNING: --no-identity-check"));
     assert!(listener.logs("listening on 127.0.0.1:"));
     let client = Client::new(listener.connect());
-    assert!(matches!(client.call(ClientRequest::Sessions), ClientReply::Sessions(_)));
-    assert!(matches!(client.call(ClientRequest::OpenUdp { bind_ip: None }), ClientReply::Failed(_)));
+    assert!(matches!(
+        client.call(ClientRequest::Sessions),
+        ClientReply::Sessions(_)
+    ));
+    assert!(matches!(
+        client.call(ClientRequest::OpenUdp { bind_ip: None }),
+        ClientReply::Failed(_)
+    ));
 }
 
 #[test]
@@ -634,7 +678,9 @@ fn a_failed_writer_shuts_down_the_supplied_connection() {
     let dir = Dir::new();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let (socket, _) = listener.accept().unwrap();
     // Keep a descriptor open so that only shutdown can give the client EOF.
     let _keep = socket.try_clone().unwrap();
@@ -655,11 +701,23 @@ fn network_requires_one_hello_and_cannot_switch_to_udp() {
     let dir = Dir::new();
     let listener = Listener::open(&dir.0);
     let stream = listener.device(1);
-    let client = Client(FrontClient::new(Box::new(stream.try_clone().unwrap()), Box::new(stream)));
-    assert!(matches!(client.call(ClientRequest::Sessions), ClientReply::Failed(_)));
+    let client = Client(FrontClient::new(
+        Box::new(stream.try_clone().unwrap()),
+        Box::new(stream),
+    ));
+    assert!(matches!(
+        client.call(ClientRequest::Sessions),
+        ClientReply::Failed(_)
+    ));
     hello(&client, 3);
-    assert!(matches!(client.call(ClientRequest::Hello { major: 1, minor: 0 }), ClientReply::Failed(_)));
-    assert!(matches!(client.call(ClientRequest::OpenUdp { bind_ip: None }), ClientReply::Failed(_)));
+    assert!(matches!(
+        client.call(ClientRequest::Hello { major: 1, minor: 0 }),
+        ClientReply::Failed(_)
+    ));
+    assert!(matches!(
+        client.call(ClientRequest::OpenUdp { bind_ip: None }),
+        ClientReply::Failed(_)
+    ));
     let mut large = listener.device(1);
     large.write_all(&(64u32 << 20).to_le_bytes()).unwrap();
     assert!(is_refused(large));

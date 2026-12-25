@@ -19,7 +19,9 @@ impl Json {
     pub fn parse(text: &str) -> Option<Self> {
         let mut rest = text;
         let value = value(&mut rest, 0, &mut 65_536)?;
-        rest.trim_start_matches([' ', '\t', '\n', '\r']).is_empty().then_some(value)
+        rest.trim_start_matches([' ', '\t', '\n', '\r'])
+            .is_empty()
+            .then_some(value)
     }
 
     pub fn get(&self, key: &str) -> Option<&Self> {
@@ -38,7 +40,9 @@ impl Json {
 }
 
 fn skip(rest: &mut &str, token: char) -> Option<()> {
-    *rest = rest.trim_start_matches([' ', '\t', '\n', '\r']).strip_prefix(token)?;
+    *rest = rest
+        .trim_start_matches([' ', '\t', '\n', '\r'])
+        .strip_prefix(token)?;
     Some(())
 }
 
@@ -74,7 +78,10 @@ fn value(rest: &mut &str, depth: u32, remaining: &mut usize) -> Option<Json> {
                 *rest = rest.trim_start_matches([' ', '\t', '\n', '\r']);
                 let key = text(rest)?;
                 skip(rest, ':')?;
-                if entries.insert(key, value(rest, depth + 1, remaining)?).is_some() {
+                if entries
+                    .insert(key, value(rest, depth + 1, remaining)?)
+                    .is_some()
+                {
                     return None;
                 }
                 if skip(rest, ',').is_none() {
@@ -190,7 +197,14 @@ mod tests {
             "{} {}",
             r#""\u12""#,
             r#""\ud800x""#,
-            "truth", "01", "1e", "1.", "-.1", "+0", "null\u{a0}", "\"a\n\"",
+            "truth",
+            "01",
+            "1e",
+            "1.",
+            "-.1",
+            "+0",
+            "null\u{a0}",
+            "\"a\n\"",
             r#""\u+041""#,
             r#"{"Tags":null,"T\u0061gs":["tag:server"]}"#,
             &deep,
