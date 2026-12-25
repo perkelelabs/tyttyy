@@ -15,7 +15,7 @@ Maximum frame payload is `64 MiB`.
 ## Versioning and forward compatibility
 
 - Connections start with `Hello { major: u16, minor: u16 }`.
-- Current version: `major = 1`, `minor = 2`.
+- Current version: `major = 1`, `minor = 3`.
 - Mismatched major version is rejected with `Failed`.
 - Within a major version:
   - Unknown request tags return `Failed("unknown request")`.
@@ -29,6 +29,10 @@ Maximum frame payload is `64 MiB`.
 | `1.0` | Base holder/client protocol, OSC 7501 status reports, UDP transport |
 | `1.1` | Live session migration: holder `HandOff` (tag 13) / `HandedOff` (tag 7, `SCM_RIGHTS`) and `adopt`/`handoff` handshake |
 | `1.2` | `ProcessInfo` (holder tags 14/8, client tags 15/9) and trailing `child_pid: u32` on `Attached` |
+| `1.3` | Streams to a TCP port of the machine (client tags 20 to 23, replies 20 and 110 to 112), `Ping` and `Pong` over a network socket. The holder protocol did not change |
+
+A holder says the version of the program that started it. A front must work with each older holder
+of the same major version, because an update leaves the running holders as they are.
 
 ## Holder protocol (Unix socket, one session)
 
@@ -91,6 +95,14 @@ Requests (client -> front):
 | 13 | `Forget` | `session: str` |
 | 14 | `OpenUdp` | `bind_ip: Option<str>` |
 | 15 | `ProcessInfo` | `session: str` |
+| 20 | `OpenPort` | `stream: u32, window: u32, port: u16` |
+| 21 | `StreamData` | `stream: u32, data: bytes` |
+| 22 | `StreamCredit` | `stream: u32, bytes: u32` |
+| 23 | `StreamEnd` | `stream: u32, error: Option<str>` |
+| 24 | `Pong` | (empty) |
+
+The tags 16 and 17, and the replies 10 and 104, were in builds that were never released. Do not
+use them again.
 
 Replies and unsolicited messages (front -> client):
 
@@ -105,12 +117,42 @@ Replies and unsolicited messages (front -> client):
 | 7 | `History` | no | `session: str, data: bytes` |
 | 8 | `UdpReady` | no | `port: u16, key: [u8; 32]` |
 | 9 | `ProcessInfo` | no | `session: str, child_pid: u32, foreground_pid: u32, foreground_name: Option<str>, foreground_names: Vec<str>, cwd: Option<str>` |
+| 20 | `Opened` | no | `window: u32` |
 | 100 | `Output` | yes | `session: str, offset: u64, input_ack: u64, echo_enabled: bool, data: bytes` |
 | 101 | `EchoAck` | yes | `session: str, input_ack: u64, echo_enabled: bool` |
 | 102 | `Resync` | yes | `session: str, offset: u64, snapshot: bytes, echo_enabled: bool, size: PtySize` |
 | 103 | `Event` | yes | `event: SessionEvent` |
+| 110 | `StreamData` | yes | `stream: u32, data: bytes` |
+| 111 | `StreamCredit` | yes | `stream: u32, bytes: u32` |
+| 112 | `StreamEnd` | yes | `stream: u32, error: Option<str>` |
+| 113 | `Ping` | yes | (empty) |
 
 `SessionSummary` never contains `env`.
+
+## Streams
+
+A client can open streams inside its connection. `OpenPort` connects to a TCP port on `127.0.0.1`,
+else `::1`, of the machine, for example for the web server of a program in a session.
+
+- The client chooses the number of the stream. It can use a number again when both sides ended it.
+- The reply is `Opened` or `Failed`. `window` is how many bytes the client can send at first,
+  and `window` in the request is the same for the front.
+- **Flow control:** each side sends only what the other one allowed, and `StreamCredit` allows more
+  after the data was used. A front ends a stream that got more than it allowed (256 KiB).
+- **Terminals first:** the front writes what is for a terminal before the data of streams, at most 16 KiB
+  in one frame. What is already on the way is the sum of the windows, so a client keeps that
+  small: `pytty` allows 256 KiB for a stream and about 512 KiB for all.
+- `StreamEnd` without an error: that side sends nothing more, the other one still can. With an error the
+  whole stream is over.
+- Streams need a transport that loses nothing. Over UDP the reply is `Failed("unknown request")`. They end
+  with the connection.
+
+## Network sockets
+
+`tyttyy listen` ([setup](listen.md)) speaks the same protocol on a TCP connection, which can be gone without
+an end. The front sends `Ping` every 20 seconds to a client of version 1.3 or later, and the client answers
+with `Pong`. The front ends a connection when nothing at all came for 60 seconds, and a client can do
+the same.
 
 ## UDP transport (Phase 6)
 

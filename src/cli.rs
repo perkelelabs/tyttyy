@@ -1,6 +1,7 @@
 //! Command-line interface for the single `tyttyy` binary.
 
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::net::Ipv4Addr;
 use std::os::fd::{AsFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use rustix::termios::{self, LocalModes, OptionalActions, Termios};
 
 use crate::front;
 use crate::holder::{self, AdoptConfig, HolderConfig};
+use crate::listen;
 use crate::osc::{BlockedKind, ProgramState, ProgramStatusReport};
 use crate::paths;
 use crate::proto::{
@@ -43,6 +45,7 @@ fn is_known_verb(s: &str) -> bool {
         s,
         "__holder"
             | "serve"
+            | "listen"
             | "spawn"
             | "list"
             | "ls"
@@ -164,7 +167,8 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
     let host = inv.host.as_deref();
     match inv.cmd.as_str() {
         "__holder" => cmd_holder(inv.args),
-        "serve" => cmd_serve(host, opts),
+        "serve" => cmd_serve(host, opts, inv.args),
+        "listen" => cmd_listen(host, inv.args),
         "spawn" => cmd_spawn(host, opts, inv.args),
         "list" | "ls" => cmd_list(host, opts, inv.args),
         "attach" => cmd_attach(host, opts, inv.args),
@@ -213,6 +217,7 @@ Examples:
 Commands:
   spawn [--name NAME] [--cwd DIR] [--tag K=V]... [--rows N] [--cols N] [--attach|-a] [-- CMD [ARGS...]]
   serve
+  listen [--port 9092] [--owner LOGIN] [--tailscaled SOCKET]
   list [--json]
   attach <id-or-name> [--viewer|--readonly] [--detach-keys ctrl-p,ctrl-q|ctrl-]|none]
   kill [--signal SIG] [--forget] <id-or-name>
@@ -354,12 +359,40 @@ fn cmd_holder(args: Vec<String>) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-fn cmd_serve(host: Option<&str>, opts: RemoteOpts) -> Result<(), String> {
+fn cmd_serve(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(), String> {
     if let Some(h) = host {
         return crate::remote_cli::run_bridge_stdio(h, opts.allow_udp, opts.verbose);
     }
     let dir = paths::state_dir().map_err(|e| e.to_string())?;
-    front::run_serve(dir).map_err(|e| e.to_string())
+    // `tyttyy listen` gives the connection as stdin and stdout.
+    let socket = args.iter().any(|arg| arg == "--socket");
+    front::run_serve(dir, socket).map_err(|e| e.to_string())
+}
+
+fn cmd_listen(host: Option<&str>, args: Vec<String>) -> Result<(), String> {
+    if host.is_some() {
+        return Err("listen works only on this machine".into());
+    }
+    let mut config = listen::Config {
+        address: Ipv4Addr::LOCALHOST.into(),
+        port: listen::DEFAULT_PORT,
+        owner: None,
+        tailscaled: None,
+        check_identity: true,
+    };
+    let mut args = args.into_iter();
+    while let Some(flag) = args.next() {
+        let mut value = || args.next().ok_or(format!("missing value for {flag}"));
+        match flag.as_str() {
+            "--port" => config.port = value()?.parse().map_err(|_| "invalid --port")?,
+            "--owner" => config.owner = Some(value()?).filter(|owner| !owner.is_empty()),
+            "--tailscaled" => config.tailscaled = Some(value()?.into()),
+            "--address" => config.address = value()?.parse().map_err(|_| "invalid --address")?,
+            "--no-identity-check" => config.check_identity = false,
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+    }
+    listen::run(config).map_err(|e| e.to_string())
 }
 
 fn cmd_spawn(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(), String> {

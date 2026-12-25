@@ -30,6 +30,24 @@ pub fn state_dir() -> io::Result<PathBuf> {
     Ok(PathBuf::from(home).join(".local/state/tyttyy"))
 }
 
+/// This program, to start it again. A front or a listener can run for months while an update
+/// replaces the file: then it is the new one at the same place.
+pub fn own_exe() -> io::Result<PathBuf> {
+    let exe = env::current_exe()?;
+    if exe.exists() {
+        return Ok(exe);
+    }
+    let new = exe
+        .to_str()
+        .and_then(|path| path.strip_suffix(" (deleted)"));
+    Ok(match new.map(PathBuf::from).filter(|path| path.exists()) {
+        Some(new) => new,
+        // Without a name, the kernel still has the file.
+        None if cfg!(target_os = "linux") => PathBuf::from("/proc/self/exe"),
+        None => exe,
+    })
+}
+
 pub fn sessions_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("sessions")
 }

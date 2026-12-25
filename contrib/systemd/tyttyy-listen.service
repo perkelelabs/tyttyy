@@ -1,0 +1,14 @@
+# The sessions of this user for his other devices in the tailnet (docs/listen.md).
+# Copy it to ~/.config/systemd/user/, then: systemctl --user enable --now tyttyy-listen
+[Unit]
+Description=Terminal sessions for the tailnet (tyttyy)
+
+[Service]
+ExecStart=%h/.local/bin/tyttyy listen
+Restart=always
+RestartSec=5
+# Only the listener: the sessions and the open connections that it started go on.
+KillMode=process
+
+[Install]
+WantedBy=default.target

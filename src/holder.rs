@@ -1229,7 +1229,7 @@ pub fn query_holder_info(path: &Path) -> io::Result<SessionSummary> {
     }
 }
 
-/// Spawn a new detached holder process via `current_exe() __holder`.
+/// Spawn a new detached holder process via `own_exe() __holder`.
 pub fn spawn_holder_process(
     state_dir: &Path,
     name: Option<&str>,
@@ -1241,7 +1241,7 @@ pub fn spawn_holder_process(
 ) -> io::Result<String> {
     let _ = paths::ensure_state_dirs(state_dir)?;
     let id = paths::generate_session_id();
-    let exe = std::env::current_exe()?;
+    let exe = paths::own_exe()?;
     let log_path = state_dir.join("holder.log");
 
     let mut args = vec![
@@ -1294,7 +1294,7 @@ pub fn spawn_adopted_holder_process(
 
     let _ = paths::ensure_state_dirs(state_dir)?;
     let id = paths::generate_session_id();
-    let exe = std::env::current_exe()?;
+    let exe = paths::own_exe()?;
     let log_path = state_dir.join("holder.log");
 
     let seed_file = if !req.seed.is_empty() {

@@ -1,0 +1,725 @@
+//! `tyttyy listen` with a Tailscale that is not one, the streams of the client protocol, and
+//! the program next to an older version of itself.
+
+use std::ffi::OsStr;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tyttyy::front::{self, FrontClient};
+use tyttyy::proto::{
+    ClientReply, ClientRequest, HolderRequest, PROTOCOL_MAJOR, PROTOCOL_MINOR, PtySize, Role,
+    UNKNOWN_REQUEST,
+};
+
+const NEW: &str = env!("CARGO_BIN_EXE_tyttyy");
+const OWNER: &str = "me@example.com";
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// A state directory whose sessions end with it.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new() -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from(format!("/tmp/ptl-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        for session in front::list_sessions(&self.0).unwrap_or_default() {
+            let path = tyttyy::paths::socket_path(&self.0, &session.id);
+            let _ = front::call_holder(&path, HolderRequest::Kill { signal: 9 });
+            for _ in 0..100 {
+                let _ = front::call_holder(&path, HolderRequest::Forget);
+                if !path.exists() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// With another process: while this one has the file open for writing, a test at the same time
+/// can start a program that inherits it, and then the copy is too busy to run.
+fn copy(from: impl AsRef<OsStr>, to: impl AsRef<OsStr>) {
+    let status = Command::new("cp").arg(from).arg(to).status().unwrap();
+    assert!(status.success());
+}
+
+/// Answers like the LocalAPI: 100.64.0.1 is the owner, .2 another user, .3 a device with tags.
+fn fake_tailscaled(dir: &Path, own_tags: &str) -> PathBuf {
+    let path = dir.join("tailscaled.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let own_tags = own_tags.to_owned();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            reader.read_line(&mut line).unwrap();
+            let mut rest = String::new();
+            while reader.read_line(&mut rest).unwrap() > 2 {}
+            let user = |login: &str, tags: &str| {
+                format!(
+                    r#"{{"Node":{{"ID":1,"Tags":{tags}}},"UserProfile":{{"ID":2,"LoginName":"{login}"}},"CapMap":null}}"#
+                )
+            };
+            let body = if line.contains("/status?") {
+                format!(
+                    r#"{{"Self":{{"UserID":42,"Tags":{own_tags}}},"User":{{"42":{{"ID":42,"LoginName":"{OWNER}"}}}}}}"#
+                )
+            } else if line.contains("addr=100.64.0.1:") {
+                user(OWNER, "null")
+            } else if line.contains("addr=100.64.0.2:") {
+                user("you@example.com", "null")
+            } else if line.contains("addr=100.64.0.3:") {
+                user(OWNER, r#"["tag:server"]"#)
+            } else {
+                let _ = stream.write_all(b"HTTP/1.0 404 Not Found\r\n\r\nno match\n");
+                continue;
+            };
+            let _ = write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}");
+        }
+    });
+    path
+}
+
+struct Listener {
+    child: Child,
+    port: u16,
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Listener {
+    fn start(binary: &Path, dir: &Path, args: &[&str]) -> Self {
+        let mut child = Command::new(binary)
+            .args(["listen", "--port", "0"])
+            .args(args)
+            .env("TYTTYY_STATE_DIR", dir)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut errors = BufReader::new(child.stderr.take().unwrap());
+        let mut port = None;
+        let mut line = String::new();
+        while port.is_none() && errors.read_line(&mut line).unwrap() > 0 {
+            if let Some((_, address)) = line.trim().split_once("listening on ") {
+                port = Some(address.parse::<SocketAddr>().unwrap().port());
+            }
+            line.clear();
+        }
+        // Keeps the pipe open for the rest.
+        thread::spawn(move || std::io::copy(&mut errors, &mut std::io::sink()));
+        let port = port.expect("the listener did not start");
+        Self { child, port }
+    }
+
+    /// Without the check of the identity.
+    fn open(dir: &Path) -> Self {
+        Self::start(Path::new(NEW), dir, &["--no-identity-check"])
+    }
+
+    fn connect(&self) -> TcpStream {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        stream
+    }
+
+    fn client(&self) -> Client {
+        Client::new(self.connect())
+    }
+}
+
+fn proxy_header(from: [u8; 4]) -> Vec<u8> {
+    let mut out = b"\r\n\r\n\0\r\nQUIT\n\x21\x11\x00\x0c".to_vec();
+    out.extend(from);
+    out.extend([100, 64, 0, 9, 0x30, 0x39, 0x23, 0x84]);
+    out
+}
+
+/// A client that answers pings.
+struct Client(FrontClient);
+
+impl Client {
+    fn new(stream: TcpStream) -> Self {
+        let client = Self(FrontClient::new(
+            Box::new(stream.try_clone().unwrap()),
+            Box::new(stream),
+        ));
+        let hello = ClientRequest::Hello {
+            major: PROTOCOL_MAJOR,
+            minor: PROTOCOL_MINOR,
+        };
+        assert!(matches!(client.call(hello), ClientReply::Hello { .. }));
+        client
+    }
+
+    fn next(&self) -> (u64, ClientReply) {
+        loop {
+            match self.0.recv().unwrap().expect("the connection ended") {
+                (_, ClientReply::Ping) => {
+                    self.0.send(ClientRequest::Pong).unwrap();
+                }
+                reply => return reply,
+            }
+        }
+    }
+
+    fn call(&self, request: ClientRequest) -> ClientReply {
+        let id = self.0.send(request).unwrap();
+        loop {
+            let (of, reply) = self.next();
+            if of == id {
+                return reply;
+            }
+        }
+    }
+
+    fn open_port(&self, stream: u32, window: u32, port: u16) -> ClientReply {
+        self.call(ClientRequest::OpenPort {
+            stream,
+            window,
+            port,
+        })
+    }
+
+    fn give(&self, stream: u32, bytes: u32) {
+        let credit = ClientRequest::StreamCredit { stream, bytes };
+        self.0.send(credit).unwrap();
+    }
+
+    /// The data of a stream until its end or until `most` bytes, with new credit.
+    fn read(&self, id: u32, most: usize) -> (Vec<u8>, Option<Option<String>>) {
+        let mut all = Vec::new();
+        while all.len() < most {
+            match self.next().1 {
+                ClientReply::StreamData { stream, data } if stream == id => {
+                    self.give(id, data.len() as u32);
+                    all.extend(data);
+                }
+                ClientReply::StreamEnd { stream, error } if stream == id => {
+                    return (all, Some(error));
+                }
+                _ => {}
+            }
+        }
+        (all, None)
+    }
+
+    fn spawn(&self, script: &str) -> String {
+        let spawn = ClientRequest::Spawn {
+            name: None,
+            command: ["/bin/sh", "-c", script].map(str::to_owned).to_vec(),
+            cwd: None,
+            env: Vec::new(),
+            size: PtySize::default(),
+            tags: Vec::new(),
+        };
+        match self.call(spawn) {
+            ClientReply::Spawned(summary) => summary.id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn attach(&self, session: &str) {
+        let attach = ClientRequest::Attach {
+            session: session.to_owned(),
+            role: Role::Writer,
+            from_offset: 0,
+            force_writer: true,
+            want_snapshot: false,
+            client_key: "test".into(),
+        };
+        let reply = self.call(attach);
+        assert!(matches!(reply, ClientReply::Attached { .. }), "{reply:?}");
+    }
+
+    /// Types a line; the time until the terminal echoes it.
+    fn type_line(&self, session: &str, seq: u64, text: &str) -> Duration {
+        let started = Instant::now();
+        let input = ClientRequest::Input {
+            session: session.to_owned(),
+            seq,
+            data: format!("{text}\n").into_bytes(),
+        };
+        self.0.send(input).unwrap();
+        let mut seen = Vec::new();
+        loop {
+            match self.next().1 {
+                ClientReply::Output { data, .. } => {
+                    seen.extend(data);
+                    if String::from_utf8_lossy(&seen).contains(text) {
+                        return started.elapsed();
+                    }
+                }
+                ClientReply::StreamData { stream, data } => {
+                    self.give(stream, data.len() as u32);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Whether the server closes without a word.
+fn is_refused(mut stream: TcpStream) -> bool {
+    matches!(stream.read(&mut [0; 16]), Ok(0) | Err(_))
+}
+
+#[test]
+fn only_the_devices_of_the_owner_get_in() {
+    let dir = Dir::new();
+    let socket = fake_tailscaled(&dir.0, "null");
+    let args = ["--tailscaled", socket.to_str().unwrap()];
+    let listener = Listener::start(Path::new(NEW), &dir.0, &args);
+    for last in [2, 3, 4] {
+        let mut stream = listener.connect();
+        stream.write_all(&proxy_header([100, 64, 0, last])).unwrap();
+        assert!(is_refused(stream), "100.64.0.{last}");
+    }
+    let mut stream = listener.connect();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    assert!(is_refused(stream), "no header");
+
+    let mut stream = listener.connect();
+    let header = proxy_header([100, 64, 0, 1]);
+    // In two parts, as a network can bring it.
+    stream.write_all(&header[..20]).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    stream.write_all(&header[20..]).unwrap();
+    let client = Client::new(stream);
+    let session = client.spawn("cat");
+    assert!(matches!(client.call(ClientRequest::Sessions),
+        ClientReply::Sessions(list) if list.len() == 1 && list[0].id == session));
+}
+
+#[test]
+fn a_silent_stranger_does_not_stay() {
+    let dir = Dir::new();
+    let socket = fake_tailscaled(&dir.0, "null");
+    let args = ["--tailscaled", socket.to_str().unwrap()];
+    let listener = Listener::start(Path::new(NEW), &dir.0, &args);
+    let started = Instant::now();
+    let silent: Vec<TcpStream> = (0..32).map(|_| listener.connect()).collect();
+    thread::sleep(Duration::from_millis(200));
+    assert!(is_refused(listener.connect()), "one more than allowed");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    // One that sends a byte from time to time has no more time.
+    let slow = silent[0].try_clone().unwrap();
+    thread::spawn(move || {
+        for byte in proxy_header([100, 64, 0, 1]) {
+            thread::sleep(Duration::from_millis(400));
+            if (&slow).write_all(&[byte]).is_err() {
+                return;
+            }
+        }
+    });
+    for stream in silent {
+        assert!(is_refused(stream));
+    }
+    assert!(started.elapsed() < Duration::from_secs(8));
+    let mut stream = listener.connect();
+    stream.write_all(&proxy_header([100, 64, 0, 1])).unwrap();
+    Client::new(stream);
+}
+
+#[test]
+fn a_device_with_tags_needs_an_owner() {
+    let dir = Dir::new();
+    let socket = fake_tailscaled(&dir.0, r#"["tag:server"]"#);
+    let socket = socket.to_str().unwrap();
+    let output = Command::new(NEW)
+        .args(["listen", "--port", "0", "--tailscaled", socket])
+        .env("TYTTYY_STATE_DIR", &dir.0)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--owner"));
+    let args = ["--tailscaled", socket, "--owner", "you@example.com"];
+    let listener = Listener::start(Path::new(NEW), &dir.0, &args);
+    let mut stream = listener.connect();
+    stream.write_all(&proxy_header([100, 64, 0, 2])).unwrap();
+    Client::new(stream);
+}
+
+#[test]
+fn the_check_cannot_be_left_out_by_accident() {
+    let output = Command::new(NEW)
+        .args(["listen", "--port", "0", "--address", "0.0.0.0"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--no-identity-check"));
+}
+
+#[test]
+fn a_client_that_went_away_without_a_word_is_noticed() {
+    let dir = Dir::new();
+    // A program in between, for the variable that only this test has.
+    let program = dir.0.join("quick");
+    let script = format!("#!/bin/sh\nTYTTYY_PING_SECS=1 exec {NEW} \"$@\"\n");
+    std::fs::write(dir.0.join("script"), script).unwrap();
+    copy(dir.0.join("script"), &program);
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = Listener::start(&program, &dir.0, &["--no-identity-check"]);
+    // It reads, but never answers a ping. Then one that does not even say hello.
+    for says_hello in [true, false] {
+        let mut stream = listener.connect();
+        if says_hello {
+            let (tag, body) = ClientRequest::Hello { major: 1, minor: 3 }.encode();
+            tyttyy::proto::write_frame(&mut stream, tag, 1, &body).unwrap();
+        }
+        let started = Instant::now();
+        let mut got = Vec::new();
+        let _ = stream.read_to_end(&mut got);
+        let took = started.elapsed();
+        assert!(
+            took > Duration::from_secs(2) && took < Duration::from_secs(8),
+            "{took:?}"
+        );
+    }
+    // A client that answers stays, and so does one that is too old to be asked.
+    let new = listener.client();
+    let (tag, body) = ClientRequest::Hello { major: 1, minor: 2 }.encode();
+    let mut old = listener.connect();
+    tyttyy::proto::write_frame(&mut old, tag, 1, &body).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        new.call(ClientRequest::Sessions);
+        thread::sleep(Duration::from_millis(100));
+    }
+    let (tag, body) = ClientRequest::Sessions.encode();
+    tyttyy::proto::write_frame(&mut old, tag, 2, &body).unwrap();
+    let mut old = BufReader::new(old);
+    let hello = tyttyy::proto::read_frame(&mut old).unwrap().unwrap();
+    let sessions = tyttyy::proto::read_frame(&mut old).unwrap().unwrap();
+    assert_eq!(
+        (hello.req_id, sessions.req_id),
+        (1, 2),
+        "and no ping between"
+    );
+}
+
+#[test]
+fn a_port_goes_both_ways() {
+    let dir = Dir::new();
+    let listener = Listener::open(&dir.0);
+    let client = listener.client();
+    // The server gets all until the end of the client, and then answers in reverse.
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = server.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in server.incoming() {
+            let mut stream = stream.unwrap();
+            let mut got = Vec::new();
+            stream.read_to_end(&mut got).unwrap();
+            got.reverse();
+            stream.write_all(&got).unwrap();
+        }
+    });
+    let sent: Vec<u8> = (0..700_000u32).map(|n| (n % 251) as u8).collect();
+    let ClientReply::Opened { window, .. } = client.open_port(5, 1 << 18, port) else {
+        panic!("not open");
+    };
+    let mut credit = window as usize;
+    for data in sent.chunks(16 << 10) {
+        while credit < data.len() {
+            if let ClientReply::StreamCredit { stream: 5, bytes } = client.next().1 {
+                credit += bytes as usize;
+            }
+        }
+        credit -= data.len();
+        let data = data.to_vec();
+        client
+            .0
+            .send(ClientRequest::StreamData { stream: 5, data })
+            .unwrap();
+    }
+    let end = ClientRequest::StreamEnd {
+        stream: 5,
+        error: None,
+    };
+    client.0.send(end).unwrap();
+    let (mut got, end) = client.read(5, usize::MAX);
+    got.reverse();
+    assert_eq!(end, Some(None));
+    assert!(got == sent);
+
+    // The number is free again; nothing answers at a port that is not open.
+    let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let reply = client.open_port(5, 1 << 18, port);
+    assert!(matches!(reply, ClientReply::Failed(_)), "{reply:?}");
+}
+
+#[test]
+fn an_aborted_stream_closes_the_port() {
+    let dir = Dir::new();
+    let listener = Listener::open(&dir.0);
+    let client = listener.client();
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = server.local_addr().unwrap().port();
+    let accept = || {
+        let (stream, _) = server.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+    };
+    client.open_port(1, 1 << 18, port);
+    let mut stream = accept();
+    let error = Some(String::new());
+    client
+        .0
+        .send(ClientRequest::StreamEnd { stream: 1, error })
+        .unwrap();
+    assert!(matches!(stream.read(&mut [0]), Ok(0)));
+    // The same when the client goes, with data on the way that nobody takes.
+    client.open_port(2, 1000, port);
+    let mut stream = accept();
+    stream.write_all(&[7; 5000]).unwrap();
+    assert_eq!(client.read(2, 100).0.len(), 1000);
+    drop(client);
+    assert!(matches!(stream.read(&mut [0]), Ok(0) | Err(_)));
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// A network of 2 MB/s between the client and the server.
+fn slow_network(port: u16) -> u16 {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let own = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (client, _) = listener.accept().unwrap();
+        let server = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let (mut up, mut to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+        thread::spawn(move || std::io::copy(&mut up, &mut to));
+        let (mut from, mut down) = (server, client);
+        let mut buf = [0; 4096];
+        while let Ok(n @ 1..) = from.read(&mut buf) {
+            thread::sleep(Duration::from_micros(n as u64 / 2));
+            if down.write_all(&buf[..n]).is_err() {
+                return;
+            }
+        }
+    });
+    own
+}
+
+#[test]
+fn a_download_does_not_stop_the_typing() {
+    let dir = Dir::new();
+    let listener = Listener::open(&dir.0);
+    let port = slow_network(listener.port);
+    let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let client = Client::new(stream);
+    let session = client.spawn("stty -echo; cat");
+    client.attach(&session);
+    thread::sleep(Duration::from_millis(300));
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let from = server.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (mut stream, _) = server.accept().unwrap();
+        while stream.write_all(&[7; 1 << 16]).is_ok() {}
+    });
+    client.open_port(1, 1 << 18, from);
+    client.read(1, 1 << 20);
+    for seq in 1..=10 {
+        let took = client.type_line(&session, seq, &format!("line-{seq}-"));
+        // What was on the way needs 130 ms. The download never ends.
+        assert!(took < Duration::from_millis(600), "{took:?}");
+    }
+}
+
+/// The version that is in use now: a real binary, from the environment.
+fn old_binary() -> Option<PathBuf> {
+    let path = std::env::var_os("TYTTYY_OLD_BINARY").map(PathBuf::from);
+    if path.is_none() {
+        eprintln!("TYTTYY_OLD_BINARY is not set: nothing tested");
+    }
+    path
+}
+
+struct Serve(Child, Client);
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn serve(binary: &Path, dir: &Path) -> Serve {
+    let mut child = Command::new(binary)
+        .arg("serve")
+        .env("TYTTYY_STATE_DIR", dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (input, output) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let client = Client(FrontClient::new(Box::new(output), Box::new(input)));
+    Serve(child, client)
+}
+
+fn hello(client: &Client, minor: u16) -> u16 {
+    match client.call(ClientRequest::Hello { major: 1, minor }) {
+        ClientReply::Hello { major: 1, minor } => minor,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The user replaces the binary while many sessions run, and their fronts too.
+#[test]
+fn sessions_of_an_old_version_live_on_after_an_update() {
+    let Some(old) = old_binary() else { return };
+    let dir = Dir::new();
+    let program = dir.0.join("tyttyy");
+    copy(&old, &program);
+    let old_front = serve(&program, &dir.0);
+    assert_eq!(hello(&old_front.1, 2), 2);
+    let sessions: Vec<String> = (0..37)
+        .map(|_| {
+            old_front
+                .1
+                .spawn("stty -echo; echo ready; while read -r l; do echo \"$$ $l\"; done")
+        })
+        .collect();
+    for session in &sessions {
+        old_front.1.attach(session);
+    }
+    old_front.1.type_line(&sessions[0], 1, "before");
+    let pids = |client: &Client| -> Vec<u32> {
+        let pid = |id: &String| match client.call(ClientRequest::ProcessInfo {
+            session: id.clone(),
+        }) {
+            ClientReply::ProcessInfo { child_pid, .. } => child_pid,
+            other => panic!("{other:?}"),
+        };
+        sessions.iter().map(pid).collect()
+    };
+    let before = pids(&old_front.1);
+
+    // As the install script does it.
+    let new = dir.0.join("tyttyy.new");
+    copy(NEW, &new);
+    std::fs::rename(&new, &program).unwrap();
+
+    let listener = Listener::start(&program, &dir.0, &["--no-identity-check"]);
+    let client = listener.client();
+    match client.call(ClientRequest::Sessions) {
+        ClientReply::Sessions(list) => assert_eq!(list.len(), sessions.len()),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(pids(&client), before);
+    for (n, session) in sessions.iter().enumerate() {
+        client.attach(session);
+        client.type_line(session, 100, &format!("after-{n}-"));
+    }
+    // The old front still works next to the new one.
+    old_front.1.type_line(&sessions[5], 200, "old-front");
+    // The new front starts sessions of the new version, which an old front can show.
+    let session = client.spawn("stty -echo; cat");
+    let other_old = serve(&old, &dir.0);
+    hello(&other_old.1, 2);
+    other_old.1.attach(&session);
+    other_old.1.type_line(&session, 1, "old-with-new");
+    // Everything goes, only the holders stay.
+    drop((client, listener, old_front, other_old));
+    let last = serve(&program, &dir.0);
+    hello(&last.1, PROTOCOL_MINOR);
+    assert_eq!(pids(&last.1), before);
+}
+
+#[test]
+fn an_old_server_refuses_what_it_does_not_know() {
+    let Some(old) = old_binary() else { return };
+    let dir = Dir::new();
+    let front = serve(&old, &dir.0);
+    assert_eq!(hello(&front.1, PROTOCOL_MINOR), 2);
+    let unknown = ClientReply::Failed(UNKNOWN_REQUEST.into());
+    assert_eq!(front.1.open_port(1, 1000, 1), unknown);
+    let session = front.1.spawn("cat");
+    front.1.attach(&session);
+    front.1.type_line(&session, 1, "works");
+}
+
+/// The command line of the old version as the client, and of the new one with an old server,
+/// each with and without UDP.
+#[test]
+fn the_command_line_works_with_the_other_version() {
+    let Some(old) = old_binary() else { return };
+    let new = PathBuf::from(NEW);
+    for (client, server) in [(&old, &new), (&new, &old)] {
+        for udp in [true, false] {
+            let dir = Dir::new();
+            let run = |args: &[&str]| {
+                let output = Command::new(client)
+                    .args((!udp).then_some("--no-udp"))
+                    .arg("127.0.0.1")
+                    .args(args)
+                    .env("TYTTYY_STATE_DIR", &dir.0)
+                    .env("TYTTYY_TRANSPORT", format!("{} serve", server.display()))
+                    .env("TYTTYY_UDP_HOST", "127.0.0.1")
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{args:?}: {output:?}");
+                String::from_utf8_lossy(&output.stdout).into_owned()
+            };
+            // By its id: over UDP the client can send the request again, and start two.
+            let id = run(&["spawn", "--name", "a", "--", "/bin/cat"]);
+            let id = id.trim();
+            run(&["send", id, "--enter", "hello-there"]);
+            thread::sleep(Duration::from_millis(200));
+            assert!(run(&["history", id]).contains("hello-there"));
+            assert!(run(&["list", "--json"]).contains("\"a\""));
+            run(&["kill", "--forget", id]);
+        }
+    }
+}
+
+/// A listener runs for months: the sessions that it starts after an update are of the new
+/// version. When there is no new file, they still start on Linux.
+#[test]
+fn a_listener_starts_sessions_after_its_file_was_replaced() {
+    let dir = Dir::new();
+    let program = dir.0.join("tyttyy");
+    copy(NEW, &program);
+    let listener = Listener::start(&program, &dir.0, &["--no-identity-check"]);
+    let before = listener.client();
+    let new = dir.0.join("new");
+    copy(NEW, &new);
+    std::fs::rename(&new, &program).unwrap();
+    before.spawn("cat");
+    listener.client().spawn("cat");
+    if cfg!(target_os = "linux") {
+        std::fs::remove_file(&program).unwrap();
+        before.spawn("cat");
+        listener.client().spawn("cat");
+    }
+}

@@ -17,6 +17,8 @@ attach to it later.
   protocol over stdin/stdout (locally or over `ssh <host> tyttyy serve`). Discovers all
   holders in the state directory, spawns new ones, relays byte streams and events, and
   serves clients across holder versions.
+- **Listener** (`tyttyy listen`): one process that brings the sessions to the other devices of
+  the same Tailscale user. It starts a front for each connection ([setup](docs/listen.md)).
 
 ## State directory
 
@@ -40,6 +42,7 @@ SSH stdio fallback).
 - `tyttyy user@server attach dev` (or `tyttyy attach user@server/dev`)
 - `tyttyy spawn [--name NAME] [--cwd DIR] [--tag K=V]... [--rows N] [--cols N] [--attach|-a] [-- COMMAND [ARGS...]]`
 - `tyttyy serve`
+- `tyttyy listen [--port 9092] [--owner LOGIN] [--tailscaled SOCKET]`
 - `tyttyy list [--json]`
 - `tyttyy attach <id-or-name> [--viewer|--readonly] [--detach-keys ctrl-p,ctrl-q|ctrl-]|none]` (multi-write by default, detach: `Ctrl+P, Ctrl+Q`)
 - `tyttyy kill [--signal SIG] [--forget] <id-or-name>`
@@ -56,10 +59,11 @@ SSH stdio fallback).
 
 - **Release version** (`vX.Y.Z`, git tags): tracks releases of the `tyttyy` binary.
 - **Wire protocol version** (`major.minor`): negotiated on every `Hello` handshake and
-  printed by `tyttyy --version` (for example, `tyttyy 0.1.0 (protocol 1.2)`).
+  printed by `tyttyy --version` (for example, `tyttyy 0.1.0 (protocol 1.3)`).
 
 Clients and servers with the same `major` protocol version stay wire-compatible. New
-features raise `minor` (`1.0` base, `1.1` live `adopt`/`handoff`, `1.2` `ProcessInfo`),
+features raise `minor` (`1.0` base, `1.1` live `adopt`/`handoff`, `1.2` `ProcessInfo`,
+`1.3` streams and `listen`),
 and clients check `minor` to enable optional capabilities. Breaking wire changes raise
 `major`.
 
@@ -74,10 +78,14 @@ All builds and tests run inside Podman using cached volumes:
 ./scripts/build.sh install
 ```
 
+The tests of `tests/listen.rs` that need an older version take its binary from
+`TYTTYY_OLD_BINARY` and test nothing without it.
+
 ## Documentation
 
 - [PLAN.md](PLAN.md): design plan and phases
 - [docs/protocol.md](docs/protocol.md): holder and client wire protocols
+- [docs/listen.md](docs/listen.md): the sessions for the other devices of the tailnet
 - [docs/adr/](docs/adr/): architecture decision records
 
 ## License

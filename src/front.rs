@@ -1,7 +1,7 @@
 //! Front server (`tyttyy serve`) and machine-wide session discovery helpers.
 //!
 //! Each client connection gets its own front process. The front discovers holders under
-//! `<state_dir>/sessions/*.sock`, spawns new holders via `current_exe() __holder`, and
+//! `<state_dir>/sessions/*.sock`, spawns new holders via `own_exe() __holder`, and
 //! multiplexes client requests, byte streams, resync snapshots, and session events.
 
 use std::collections::{HashMap, HashSet};
@@ -19,11 +19,13 @@ use parking_lot::Mutex;
 
 use crate::crypto;
 use crate::holder;
+use crate::outbox::Outbox;
 use crate::paths;
 use crate::proto::{
-    ClientReply, ClientRequest, EVENT_ALL, HolderReply, HolderRequest, PROTOCOL_MAJOR,
+    ClientReply, ClientRequest, EVENT_ALL, HolderReply, HolderRequest, PING_MINOR, PROTOCOL_MAJOR,
     PROTOCOL_MINOR, SessionEvent, SessionSummary, UNKNOWN_REQUEST, read_frame, write_frame,
 };
+use crate::streams::Streams;
 use crate::udp::{
     self, DIR_CLIENT_TO_SERVER, DIR_SERVER_TO_CLIENT, DatagramKind, Reassembler, ReplayWindow,
     UdpSender,
@@ -80,11 +82,59 @@ pub fn resolve_session_socket(state_dir: &Path, query: &str) -> Result<(String, 
     Ok((found.id.clone(), path))
 }
 
-/// Run the client protocol server on stdin/stdout (`tyttyy serve`).
-pub fn run_serve(state_dir: PathBuf) -> io::Result<()> {
+/// Run the client protocol server on stdin/stdout (`tyttyy serve`). With `socket` they are one
+/// network connection, whose other end can go away without a word.
+pub fn run_serve(state_dir: PathBuf, socket: bool) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    serve_stream(state_dir, stdin.lock(), stdout)
+    serve_stream(state_dir, stdin.lock(), stdout, socket)
+}
+
+/// The time between two pings of a network connection. No answer to three of them is its end.
+const DEFAULT_PING_SECS: u64 = 20;
+
+/// What is known of the other end of a network connection.
+struct Peer {
+    heard: Mutex<Instant>,
+    /// The minor version of the client, 0 before its `Hello`.
+    minor: AtomicU64,
+}
+
+/// Notes when something came from the client.
+struct Heard<R>(R, Arc<Peer>);
+
+impl<R: Read> Read for Heard<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        *self.1.heard.lock() = Instant::now();
+        Ok(n)
+    }
+}
+
+/// Behind `tailscale serve` the connection is one with this machine, and the keepalive of TCP
+/// says nothing about the other device: so ask the client itself. One older than 1.3 cannot
+/// answer.
+fn watch_peer(shared: Arc<FrontShared>) {
+    let secs = std::env::var("TYTTYY_PING_SECS").ok();
+    let secs = secs.and_then(|v| v.parse().ok()).filter(|secs| *secs > 0);
+    let every = Duration::from_secs(secs.unwrap_or(DEFAULT_PING_SECS));
+    let mut asked = Instant::now();
+    while !shared.stop.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(100));
+        let minor = shared.peer.minor.load(Ordering::Relaxed);
+        if minor != 0 && minor < PING_MINOR {
+            continue;
+        }
+        if shared.peer.heard.lock().elapsed() > every * 3 {
+            // The reader gets the end of the connection then.
+            unsafe { libc::shutdown(libc::STDIN_FILENO, libc::SHUT_RDWR) };
+            return;
+        }
+        if minor != 0 && asked.elapsed() >= every {
+            asked = Instant::now();
+            shared.send_stdio_only(0, ClientReply::Ping);
+        }
+    }
 }
 
 struct HolderLink {
@@ -153,7 +203,9 @@ fn udp_idle_timeout() -> Duration {
 
 struct FrontShared {
     state_dir: PathBuf,
-    out_tx: Sender<(u64, ClientReply)>,
+    out: Arc<Outbox>,
+    streams: Arc<Streams>,
+    peer: Arc<Peer>,
     holders: Mutex<HashMap<String, Arc<HolderLink>>>,
     subscribed_mask: AtomicU64,
     known_sessions: Mutex<HashSet<String>>,
@@ -190,11 +242,11 @@ impl FrontShared {
                 return;
             }
         }
-        let _ = self.out_tx.send((req_id, reply));
+        self.out.push(req_id, reply);
     }
 
     fn send_stdio_only(&self, req_id: u64, reply: ClientReply) {
-        let _ = self.out_tx.send((req_id, reply));
+        self.out.push(req_id, reply);
     }
 
     fn event_enabled(&self, ev: &SessionEvent) -> bool {
@@ -429,23 +481,32 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
     state_dir: PathBuf,
     reader: R,
     writer: W,
+    socket: bool,
 ) -> io::Result<()> {
     let _ = paths::ensure_state_dirs(&state_dir);
-    let (out_tx, out_rx) = mpsc::channel::<(u64, ClientReply)>();
+    let out = Arc::new(Outbox::default());
+    let written = out.clone();
 
     let writer_handle = thread::spawn(move || {
         let mut w = BufWriter::new(writer);
-        while let Ok((req_id, reply)) = out_rx.recv() {
+        while let Some((req_id, reply)) = written.next() {
             let (tag, body) = reply.encode();
             if write_frame(&mut w, tag, req_id, &body).is_err() {
                 break;
             }
         }
+        // A stream must not wait for a client that takes nothing more.
+        written.close();
     });
 
     let shared = Arc::new(FrontShared {
         state_dir,
-        out_tx,
+        streams: Streams::new(out.clone()),
+        out: out.clone(),
+        peer: Arc::new(Peer {
+            heard: Mutex::new(Instant::now()),
+            minor: AtomicU64::new(0),
+        }),
         holders: Mutex::new(HashMap::new()),
         subscribed_mask: AtomicU64::new(0),
         known_sessions: Mutex::new(HashSet::new()),
@@ -456,7 +517,12 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
     let watcher_shared = shared.clone();
     let watcher_handle = thread::spawn(move || watch_sessions_dir(watcher_shared));
 
-    let mut r = BufReader::new(reader);
+    if socket {
+        let shared = shared.clone();
+        thread::spawn(move || watch_peer(shared));
+    }
+
+    let mut r = BufReader::new(Heard(reader, shared.peer.clone()));
     while let Ok(Some(frame)) = read_frame(&mut r) {
         let req = match ClientRequest::decode(frame.tag, &frame.body) {
             Ok(Some(req)) => req,
@@ -469,8 +535,11 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
                 continue;
             }
         };
-        handle_client_request(&shared, frame.req_id, req);
+        if let Some(req) = handle_stream_request(&shared, frame.req_id, req) {
+            handle_client_request(&shared, frame.req_id, req);
+        }
     }
+    shared.streams.close_all();
 
     // If an authenticated UDP peer is active, keep serving over UDP even after SSH stdio closes.
     let idle_timeout = udp_idle_timeout();
@@ -489,8 +558,7 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
     }
 
     shared.stop.store(true, Ordering::Relaxed);
-    // The reader thread of each attached session holds a sender of the writer thread. Without
-    // this, a front whose client went away in the middle of a session would never end.
+    // Ends the reader thread of each attached session.
     for link in shared.holders.lock().values() {
         let _ = link
             .writer
@@ -498,15 +566,38 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
             .get_ref()
             .shutdown(std::net::Shutdown::Both);
     }
-    drop(shared);
+    out.close();
     let _ = watcher_handle.join();
     let _ = writer_handle.join();
     Ok(())
 }
 
+/// The requests for streams, which need a transport that loses nothing: not UDP. Returns any
+/// other request.
+fn handle_stream_request(
+    shared: &Arc<FrontShared>,
+    req_id: u64,
+    req: ClientRequest,
+) -> Option<ClientRequest> {
+    match req {
+        ClientRequest::OpenPort {
+            stream,
+            window,
+            port,
+        } => shared.streams.open_port(req_id, stream, window, port),
+        ClientRequest::StreamData { stream, data } => shared.streams.data(stream, data),
+        ClientRequest::StreamCredit { stream, bytes } => shared.streams.credit(stream, bytes),
+        ClientRequest::StreamEnd { stream, error } => shared.streams.end(stream, error.is_some()),
+        ClientRequest::Pong => {}
+        other => return Some(other),
+    }
+    None
+}
+
 fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequest) {
     match req {
-        ClientRequest::Hello { major, .. } => {
+        ClientRequest::Hello { major, minor } => {
+            shared.peer.minor.store(minor.into(), Ordering::Relaxed);
             if major != PROTOCOL_MAJOR {
                 shared.send_client(
                     req_id,
@@ -807,6 +898,14 @@ fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequ
             },
             Err(msg) => shared.send_client(req_id, ClientReply::Failed(msg)),
         },
+        // Only over a transport without streams.
+        ClientRequest::OpenPort { .. } => {
+            shared.send_client(req_id, ClientReply::Failed(UNKNOWN_REQUEST.into()));
+        }
+        ClientRequest::StreamData { .. }
+        | ClientRequest::StreamCredit { .. }
+        | ClientRequest::StreamEnd { .. }
+        | ClientRequest::Pong => {}
     }
 }
 

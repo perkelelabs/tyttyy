@@ -23,7 +23,9 @@ use rustix::net::{
 use crate::osc::{BlockedKind, ProgramState, ProgramStatusReport};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 2;
+pub const PROTOCOL_MINOR: u16 = 3;
+/// The first minor version whose clients answer a ping.
+pub const PING_MINOR: u64 = 3;
 
 /// Maximum payload size of one frame (64 MiB).
 pub const MAX_FRAME: usize = 64 << 20;
@@ -1272,6 +1274,27 @@ pub enum ClientRequest {
     ProcessInfo {
         session: String,
     },
+    /// A stream to a TCP port on the loopback of the machine. The client chooses the number of
+    /// the stream. `window`: how much it takes at first.
+    OpenPort {
+        stream: u32,
+        window: u32,
+        port: u16,
+    },
+    StreamData {
+        stream: u32,
+        data: Vec<u8>,
+    },
+    StreamCredit {
+        stream: u32,
+        bytes: u32,
+    },
+    StreamEnd {
+        stream: u32,
+        error: Option<String>,
+    },
+    /// The answer to [`ClientReply::Ping`].
+    Pong,
 }
 
 impl ClientRequest {
@@ -1368,6 +1391,32 @@ impl ClientRequest {
                 e.str(session);
                 15
             }
+            Self::OpenPort {
+                stream,
+                window,
+                port,
+            } => {
+                e.u32(*stream);
+                e.u32(*window);
+                e.u16(*port);
+                20
+            }
+            Self::StreamData { stream, data } => {
+                e.u32(*stream);
+                e.bytes(data);
+                21
+            }
+            Self::StreamCredit { stream, bytes } => {
+                e.u32(*stream);
+                e.u32(*bytes);
+                22
+            }
+            Self::StreamEnd { stream, error } => {
+                e.u32(*stream);
+                e.opt_str(error);
+                23
+            }
+            Self::Pong => 24,
         };
         (tag, e.finish())
     }
@@ -1434,6 +1483,24 @@ impl ClientRequest {
                 bind_ip: d.opt_str()?,
             },
             15 => Self::ProcessInfo { session: d.str()? },
+            20 => Self::OpenPort {
+                stream: d.u32()?,
+                window: d.u32()?,
+                port: d.u16()?,
+            },
+            21 => Self::StreamData {
+                stream: d.u32()?,
+                data: d.bytes()?,
+            },
+            22 => Self::StreamCredit {
+                stream: d.u32()?,
+                bytes: d.u32()?,
+            },
+            23 => Self::StreamEnd {
+                stream: d.u32()?,
+                error: d.opt_str()?,
+            },
+            24 => Self::Pong,
             _ => return Ok(None),
         };
         Ok(Some(req))
@@ -1497,6 +1564,24 @@ pub enum ClientReply {
         size: PtySize,
     },
     Event(SessionEvent),
+    /// `window`: how much the client can send at first.
+    Opened {
+        window: u32,
+    },
+    StreamData {
+        stream: u32,
+        data: Vec<u8>,
+    },
+    StreamCredit {
+        stream: u32,
+        bytes: u32,
+    },
+    StreamEnd {
+        stream: u32,
+        error: Option<String>,
+    },
+    /// Only over a network socket: the client must answer.
+    Ping,
 }
 
 impl ClientReply {
@@ -1614,6 +1699,26 @@ impl ClientReply {
                 e.event(event);
                 103
             }
+            Self::Opened { window } => {
+                e.u32(*window);
+                20
+            }
+            Self::StreamData { stream, data } => {
+                e.u32(*stream);
+                e.bytes(data);
+                110
+            }
+            Self::StreamCredit { stream, bytes } => {
+                e.u32(*stream);
+                e.u32(*bytes);
+                111
+            }
+            Self::StreamEnd { stream, error } => {
+                e.u32(*stream);
+                e.opt_str(error);
+                112
+            }
+            Self::Ping => 113,
         };
         (tag, e.finish())
     }
@@ -1687,6 +1792,20 @@ impl ClientReply {
                 size: d.size()?,
             },
             103 => Self::Event(d.event()?),
+            20 => Self::Opened { window: d.u32()? },
+            110 => Self::StreamData {
+                stream: d.u32()?,
+                data: d.bytes()?,
+            },
+            111 => Self::StreamCredit {
+                stream: d.u32()?,
+                bytes: d.u32()?,
+            },
+            112 => Self::StreamEnd {
+                stream: d.u32()?,
+                error: d.opt_str()?,
+            },
+            113 => Self::Ping,
             _ => return Ok(None),
         };
         Ok(Some(reply))
@@ -1758,6 +1877,45 @@ mod tests {
         // Forward compatibility: trailing bytes must be ignored.
         body.extend_from_slice(b"extra-future-field");
         assert_eq!(ClientReply::decode(tag, &body).unwrap(), Some(creply));
+    }
+
+    #[test]
+    fn stream_messages_roundtrip() {
+        let (stream, window) = (7, 1 << 18);
+        let error = Some("gone".to_owned());
+        for request in [
+            ClientRequest::OpenPort {
+                stream,
+                window,
+                port: 8094,
+            },
+            ClientRequest::StreamData {
+                stream,
+                data: b"x".to_vec(),
+            },
+            ClientRequest::StreamCredit { stream, bytes: 9 },
+            ClientRequest::StreamEnd {
+                stream,
+                error: error.clone(),
+            },
+            ClientRequest::Pong,
+        ] {
+            let (tag, body) = request.encode();
+            assert_eq!(ClientRequest::decode(tag, &body).unwrap(), Some(request));
+        }
+        for reply in [
+            ClientReply::Opened { window },
+            ClientReply::StreamData {
+                stream,
+                data: b"x".to_vec(),
+            },
+            ClientReply::StreamCredit { stream, bytes: 9 },
+            ClientReply::StreamEnd { stream, error },
+            ClientReply::Ping,
+        ] {
+            let (tag, body) = reply.encode();
+            assert_eq!(ClientReply::decode(tag, &body).unwrap(), Some(reply));
+        }
     }
 
     #[test]
