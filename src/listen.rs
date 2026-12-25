@@ -106,7 +106,9 @@ pub fn run(config: Config) -> io::Result<()> {
         let guard = guard.clone();
         let handle = move || {
             let _connection = connection;
-            let options = match guard.as_ref().map(|guard| guard.admit(&stream, deadline)) {
+            let admission = guard.as_ref().map(|guard| guard.admit(&stream, deadline));
+            drop(ticket);
+            let options = match admission {
                 None => Vec::new(),
                 Some(Ok(options)) => options,
                 Some(Err(err)) => {
@@ -114,7 +116,6 @@ pub fn run(config: Config) -> io::Result<()> {
                     return;
                 }
             };
-            drop(ticket);
             if let Err(err) = serve(stream, options) {
                 eprintln!("tyttyy: {err}");
             }
@@ -189,7 +190,9 @@ impl Drop for Ticket {
 
 impl Guard {
     fn admit(&self, stream: &TcpStream, deadline: Instant) -> io::Result<Vec<OsString>> {
-        let sender = check_sender(stream)?;
+        // Check before waiting for a header so an untrusted local user cannot
+        // hold admission slots for the full header timeout by staying silent.
+        let sender = check_sender(stream, deadline)?;
         let address = read_header(&mut Deadline(stream, deadline))?;
         let deadline = Tailscale::deadline();
         let device = self.tailscale.who_is(address, deadline)?;
@@ -213,7 +216,7 @@ impl Guard {
             io::Error::other(format!("{name} (id {}, {address}): {why}", device.id))
         })?;
         // A FIN can be behind buffered client requests.
-        if check_sender(stream)? != sender || Instant::now() >= deadline {
+        if check_sender(stream, deadline)? != sender || Instant::now() >= deadline {
             return Err(io::Error::other("sender changed or admission expired"));
         }
         let mut options = self.devices.options();
@@ -249,12 +252,12 @@ pub(crate) fn trusted_uid(uid: u32) -> io::Result<()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn check_sender(_: &TcpStream) -> io::Result<u64> {
+fn check_sender(_: &TcpStream, _: Instant) -> io::Result<u64> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(target_os = "macos")]
-fn check_sender(stream: &TcpStream) -> io::Result<u64> {
+fn check_sender(stream: &TcpStream, _: Instant) -> io::Result<u64> {
     use std::os::fd::{AsRawFd, FromRawFd};
 
     if !stream.peer_addr()?.ip().is_loopback() {
@@ -293,11 +296,15 @@ fn check_sender(stream: &TcpStream) -> io::Result<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn check_sender(stream: &TcpStream) -> io::Result<u64> {
+fn check_sender(stream: &TcpStream, deadline: Instant) -> io::Result<(u32, u64)> {
     use std::io::BufReader;
     use std::os::fd::AsRawFd;
-    let table = BufReader::new(std::fs::File::open("/proc/self/net/tcp")?);
-    let (uid, inode) = sender_of(table, stream.peer_addr()?, stream.local_addr()?)?;
+    let (uid, inode) = sender_of(
+        || std::fs::File::open("/proc/self/net/tcp").map(BufReader::new),
+        stream.peer_addr()?,
+        stream.local_addr()?,
+        deadline,
+    )?;
     trusted_uid(uid)?;
     let mut fd = libc::pollfd {
         fd: stream.as_raw_fd(),
@@ -308,11 +315,16 @@ fn check_sender(stream: &TcpStream) -> io::Result<u64> {
     if unsafe { libc::poll(&mut fd, 1, 0) } != 0 {
         return Err(io::Error::other("the proxy disconnected"));
     }
-    Ok(inode)
+    Ok((uid, inode))
 }
 
 #[cfg(target_os = "linux")]
-fn sender_of(table: impl io::BufRead, peer: SocketAddr, own: SocketAddr) -> io::Result<(u32, u64)> {
+fn sender_of<R: io::BufRead>(
+    mut open: impl FnMut() -> io::Result<R>,
+    peer: SocketAddr,
+    own: SocketAddr,
+    deadline: Instant,
+) -> io::Result<(u32, u64)> {
     let bad = || io::Error::other("no unique established proxy socket");
     let written = |address: SocketAddr| {
         let SocketAddr::V4(address) = address else {
@@ -325,25 +337,47 @@ fn sender_of(table: impl io::BufRead, peer: SocketAddr, own: SocketAddr) -> io::
         Ok(format!("{ip:08X}:{:04X}", address.port()))
     };
     let (peer, own) = (written(peer)?, written(own)?);
-    let mut found = None;
-    for line in table.lines() {
-        let line = line?;
-        let mut fields = line.split_whitespace().skip(1);
-        if fields.next() != Some(peer.as_str()) || fields.next() != Some(own.as_str()) {
-            continue;
+    // /proc resumes a walk in a changing table. A row can be skipped or
+    // repeated. Require one clean pass and agreement across all observations.
+    // Bound the work even when the reverse socket really is absent.
+    let mut observed = None;
+    let mut line = String::new();
+    for _ in 0..3 {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
         }
-        // TIME_WAIT can report UID zero. Require a live reverse socket.
-        if found.is_some() || fields.next() != Some("01") {
-            return Err(bad());
+        let mut table = open()?;
+        let mut matches = 0;
+        loop {
+            line.clear();
+            let n = table.read_line(&mut line)?;
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            if n == 0 {
+                break;
+            }
+            let mut fields = line.split_ascii_whitespace().skip(1);
+            if fields.next() != Some(peer.as_str()) || fields.next() != Some(own.as_str()) {
+                continue;
+            }
+            // TIME_WAIT can report UID zero. Require a live reverse socket.
+            if fields.next() != Some("01") {
+                return Err(bad());
+            }
+            let uid = fields.nth(3).and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+            let inode = fields.nth(1).and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+            if inode == 0 || observed.is_some_and(|id| id != (uid, inode)) {
+                return Err(bad());
+            }
+            observed = Some((uid, inode));
+            matches += 1;
         }
-        let uid = fields.nth(3).and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-        let inode = fields.nth(1).and_then(|v| v.parse().ok()).ok_or_else(bad)?;
-        if inode == 0 {
-            return Err(bad());
+        if matches == 1 {
+            return observed.ok_or_else(bad);
         }
-        found = Some((uid, inode));
     }
-    found.ok_or_else(bad)
+    Err(bad())
 }
 
 /// Reads until a moment, however slowly the bytes come.
@@ -506,16 +540,50 @@ mod tests {
         let own = "127.0.0.1:2".parse().unwrap();
         let ip = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
         let row = format!("1: {ip:08X}:0001 {ip:08X}:0002 01 a b c 0 0 123\n");
-        assert_eq!(sender_of(row.as_bytes(), peer, own).unwrap(), (0, 123));
+        let lookup = |table: &str| {
+            sender_of(
+                || Ok(table.as_bytes()),
+                peer,
+                own,
+                Instant::now() + HEADER_WAIT,
+            )
+        };
+        assert_eq!(lookup(&row).unwrap(), (0, 123));
         for bad in [
+            String::new(),
             row.replace(" 01 ", " 06 "),
             row.replace("123", "0"),
             row.repeat(2),
         ] {
-            assert!(sender_of(bad.as_bytes(), peer, own).is_err());
+            assert!(lookup(&bad).is_err());
         }
         let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid").unwrap();
         assert!(trusted_uid(overflow.trim().parse().unwrap()).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_changing_table_needs_a_clean_pass_with_the_same_sender() {
+        let peer = "127.0.0.1:1".parse().unwrap();
+        let own = "127.0.0.1:2".parse().unwrap();
+        let ip = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
+        let row = format!("1: {ip:08X}:0001 {ip:08X}:0002 01 a b c 42 0 123\n");
+        let repeated = row.repeat(2);
+        let lookup = |passes: &[&str]| {
+            let mut passes = passes.iter();
+            sender_of(
+                || Ok(passes.next().unwrap().as_bytes()),
+                peer,
+                own,
+                Instant::now() + HEADER_WAIT,
+            )
+        };
+        assert_eq!(lookup(&["", &repeated, &row]).unwrap(), (42, 123));
+        assert!(lookup(&[&repeated, &row.replace("123", "456")]).is_err());
+        assert!(lookup(&[&repeated, &row.replace("42", "43")]).is_err());
+        assert!(lookup(&[&format!("{row}{}", row.replace("123", "456"))]).is_err());
+        assert!(lookup(&[&row.replace(" 01 ", " 06 ")]).is_err());
+        assert!(sender_of(|| Ok(row.as_bytes()), peer, own, Instant::now()).is_err());
     }
 
     #[cfg(target_os = "linux")]
@@ -524,12 +592,15 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, peer) = listener.accept().unwrap();
-        let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
-        let own = stream.local_addr().unwrap();
+        let deadline = Instant::now() + HEADER_WAIT;
         let uid = rustix::process::geteuid().as_raw();
-        assert_eq!(sender_of(table.as_bytes(), peer, own).unwrap().0, uid);
+        let sender = check_sender(&stream, deadline).unwrap();
+        assert_eq!(sender.0, uid);
+        assert_eq!(check_sender(&stream, deadline).unwrap(), sender);
         let other = SocketAddr::new("127.0.0.2".parse().unwrap(), peer.port());
-        assert!(sender_of(table.as_bytes(), other, own).is_err());
+        let own = stream.local_addr().unwrap();
+        let open = || std::fs::File::open("/proc/self/net/tcp").map(io::BufReader::new);
+        assert!(sender_of(open, other, own, deadline).is_err());
         drop(client);
     }
 }

@@ -11,7 +11,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,14 @@ fn copy(from: impl AsRef<OsStr>, to: impl AsRef<OsStr>) {
 
 /// Answers like the LocalAPI: 100.64.0.1 and .5 are of the owner, .2 of another user, .3 has tags.
 fn fake_tailscaled(dir: &Path, own_tags: &str) -> PathBuf {
+    fake_tailscaled_with(dir, own_tags, || {})
+}
+
+fn fake_tailscaled_with(
+    dir: &Path,
+    own_tags: &str,
+    on_whois: impl FnOnce() + Send + 'static,
+) -> PathBuf {
     let file = dir.join("config/tyttyy/devices");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(file, "box1\nbox2\nbox3\nbox4\n").unwrap();
@@ -74,6 +82,7 @@ fn fake_tailscaled(dir: &Path, own_tags: &str) -> PathBuf {
     let listener = UnixListener::bind(&path).unwrap();
     let own_tags = own_tags.to_owned();
     let state = dir.to_path_buf();
+    let mut on_whois = Some(on_whois);
     thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
@@ -100,12 +109,8 @@ fn fake_tailscaled(dir: &Path, own_tags: &str) -> PathBuf {
                     r#"{{"BackendState":"Running","Self":{{"UserID":42,"Tags":{own_tags}}},"User":{{"42":{{"ID":42,"LoginName":"{owner}"}}}}}}"#
                 )
             } else if ["1", "5"].contains(&last) {
-                if state.join("hold").exists() {
-                    std::fs::write(state.join("checking"), "").unwrap();
-                    let deadline = Instant::now() + Duration::from_secs(3);
-                    while state.join("hold").exists() && Instant::now() < deadline {
-                        thread::sleep(Duration::from_millis(5));
-                    }
+                if let Some(check) = on_whois.take() {
+                    check();
                 }
                 user(OWNER, "null")
             } else if last == "6" {
@@ -134,6 +139,9 @@ impl Drop for Listener {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if thread::panicking() {
+            eprintln!("listener log:\n{}", self.log.lock().unwrap());
+        }
     }
 }
 
@@ -162,7 +170,9 @@ impl Listener {
         let all = log.clone();
         thread::spawn(move || {
             for line in errors.lines().map_while(Result::ok) {
-                all.lock().unwrap().push_str(&line);
+                let mut log = all.lock().unwrap();
+                log.push_str(&line);
+                log.push('\n');
             }
         });
         let port = port.expect("the listener did not start");
@@ -229,7 +239,11 @@ impl Client {
             major: PROTOCOL_MAJOR,
             minor: PROTOCOL_MINOR,
         };
-        assert!(matches!(client.call(hello), ClientReply::Hello { .. }));
+        let reply = client
+            .0
+            .call(hello)
+            .expect("connection failed during Hello");
+        assert!(matches!(reply, ClientReply::Hello { .. }), "{reply:?}");
         client
     }
 
@@ -403,19 +417,23 @@ fn identity_changes_and_equal_names_with_different_ids_are_refused() {
 #[test]
 fn queued_hello_after_fin_is_never_passed_to_a_front() {
     let dir = Dir::new();
-    let listener = Listener::open(&dir.0);
-    std::fs::write(dir.0.join("hold"), "").unwrap();
-    let mut stream = listener.device(1);
-    let (tag, body) = ClientRequest::Hello { major: 1, minor: 3 }.encode();
-    tyttyy::proto::write_frame(&mut stream, tag, 1, &body).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !dir.0.join("checking").exists() {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    }
-    stream.shutdown(Shutdown::Write).unwrap();
-    std::fs::remove_file(dir.0.join("hold")).unwrap();
+    // The LocalAPI may reply only after Hello is queued and the client has
+    // sent FIN. Do both inside the first WhoIs, after the initial sender check.
+    let (send, receive) = mpsc::channel::<TcpStream>();
+    let (done, finished) = mpsc::channel();
+    let socket = fake_tailscaled_with(&dir.0, "null", move || {
+        let mut stream = receive.recv().unwrap();
+        let (tag, body) = ClientRequest::Hello { major: 1, minor: 3 }.encode();
+        tyttyy::proto::write_frame(&mut stream, tag, 1, &body).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        done.send(()).unwrap();
+    });
+    let args = ["--tailscaled", socket.to_str().unwrap()];
+    let listener = Listener::start(Path::new(NEW), &dir.0, &args);
+    let stream = listener.device(1);
+    send.send(stream.try_clone().unwrap()).unwrap();
     assert!(is_refused(stream));
+    finished.try_recv().expect("refused before WhoIs and FIN");
     assert!(listener.logs("refused a connection"));
     listener.client();
 }
@@ -491,14 +509,26 @@ fn a_front_checks_the_list_before_serving_queued_requests() {
 
 #[test]
 fn a_device_that_leaves_the_list_loses_its_connections() {
+    // Drain queued replies. Only EOF and reset count as revocation.
+    let assert_closed = |client: &Client, started: Instant| loop {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        match client.0.recv() {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(err) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+                break;
+            }
+        }
+    };
     let dir = Dir::new();
     let socket = fake_tailscaled(&dir.0, "null");
     let args = ["--tailscaled", socket.to_str().unwrap()];
     let file = dir.0.join("config/tyttyy/devices");
     std::fs::write(&file, "box1\nn5CNTRL\n").unwrap();
     let listener = Listener::start(Path::new(NEW), &dir.0, &args);
-    let (stays, leaves) = (Client::new(listener.device(1)), listener.device(5));
-    let client = Client::new(leaves.try_clone().unwrap());
+    let stays = listener.client();
+    let client = Client::new(listener.device(5));
     let session = client.spawn("cat");
     client.attach(&session);
     client.type_line(&session, 1, "before");
@@ -508,7 +538,7 @@ fn a_device_that_leaves_the_list_loses_its_connections() {
         client.open_port(1, 1 << 18, server.local_addr().unwrap().port()),
         ClientReply::Opened { .. }
     ));
-    let (mut port, _) = server.accept().unwrap();
+    let (port, _) = server.accept().unwrap();
     port.set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     let udp = client.call(ClientRequest::OpenUdp { bind_ip: None });
@@ -516,10 +546,12 @@ fn a_device_that_leaves_the_list_loses_its_connections() {
 
     // The fronts must keep checking even after the listener exits.
     drop(listener);
-    std::fs::write(&file, "n1CNTRL\n").unwrap();
+    let replacement = file.with_extension("new");
+    std::fs::write(&replacement, "n1CNTRL\n").unwrap();
+    std::fs::rename(replacement, &file).unwrap();
     let started = Instant::now();
-    assert!(matches!(port.read(&mut [0]), Ok(0) | Err(_)));
-    let _ = (&leaves).read_to_end(&mut Vec::new());
+    assert!(is_refused(port));
+    assert_closed(&client, started);
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(matches!(stays.call(ClientRequest::Sessions),
         ClientReply::Sessions(list) if list.len() == 1 && list[0].id == session));
@@ -529,7 +561,7 @@ fn a_device_that_leaves_the_list_loses_its_connections() {
 
     std::fs::remove_file(&file).unwrap();
     let started = Instant::now();
-    while let Ok(Some(_)) = stays.0.recv() {}
+    assert_closed(&stays, started);
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(front::list_sessions(&dir.0).unwrap().len(), 1);
 }
@@ -589,10 +621,27 @@ fn a_silent_stranger_does_not_stay() {
     let args = ["--tailscaled", socket.to_str().unwrap()];
     let listener = Listener::start(Path::new(NEW), &dir.0, &args);
     let started = Instant::now();
-    let silent: Vec<TcpStream> = (0..32).map(|_| listener.connect()).collect();
-    thread::sleep(Duration::from_millis(200));
-    assert!(is_refused(listener.connect()), "one more than allowed");
-    assert!(started.elapsed() < Duration::from_secs(3));
+    let mut silent: Vec<TcpStream> = (0..32).map(|_| listener.connect()).collect();
+    // The listener accepts in order. The extra connection must close while
+    // every earlier one is still waiting for its header.
+    let extra = listener.connect();
+    let waiting = Instant::now();
+    assert!(is_refused(extra), "one more than allowed");
+    assert!(waiting.elapsed() < Duration::from_secs(3));
+    for (i, stream) in silent.iter().enumerate() {
+        stream.set_nonblocking(true).unwrap();
+        let result = stream.peek(&mut [0]);
+        stream.set_nonblocking(false).unwrap();
+        assert!(
+            matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "pending connection {i}: {result:?}"
+        );
+    }
+    // Completing a check frees one slot even while that client stays connected.
+    let mut listed = silent.pop().unwrap();
+    listed.write_all(&proxy_header([100, 64, 0, 1])).unwrap();
+    let _admitted = Client::new(listed);
+    listener.client();
     // One that sends a byte from time to time has no more time.
     let slow = silent[0].try_clone().unwrap();
     thread::spawn(move || {
@@ -605,6 +654,7 @@ fn a_silent_stranger_does_not_stay() {
     });
     for stream in silent {
         assert!(is_refused(stream));
+        assert!(started.elapsed() >= Duration::from_secs(5));
     }
     assert!(started.elapsed() < Duration::from_secs(8));
     let mut stream = listener.connect();
@@ -735,18 +785,27 @@ fn a_client_that_went_away_without_a_word_is_noticed() {
     let listener = Listener::with_proxy(&program, &dir.0);
     // It reads, but never answers a ping. Then one that does not even say hello.
     for version in [Some((1, 3)), Some((2, 1)), None] {
-        let mut stream = listener.device(1);
-        if let Some((major, minor)) = version {
-            let (tag, body) = ClientRequest::Hello { major, minor }.encode();
-            tyttyy::proto::write_frame(&mut stream, tag, 1, &body).unwrap();
-        }
         let started = Instant::now();
-        let mut got = Vec::new();
-        let _ = stream.read_to_end(&mut got);
+        let stream = listener.device(1);
+        let silent = FrontClient::new(Box::new(stream.try_clone().unwrap()), Box::new(stream));
+        if let Some((major, minor)) = version {
+            let reply = silent.call(ClientRequest::Hello { major, minor }).unwrap();
+            if major == 1 {
+                assert!(matches!(reply, ClientReply::Hello { .. }), "{reply:?}");
+                assert_eq!(silent.recv().unwrap(), Some((0, ClientReply::Ping)));
+            } else {
+                assert_eq!(reply, ClientReply::Failed("invalid Hello".into()));
+            }
+        }
+        while let Some(frame) = silent.recv().unwrap() {
+            assert_eq!(version, Some((1, 3)));
+            assert_eq!(frame, (0, ClientReply::Ping));
+            assert!(started.elapsed() < Duration::from_secs(8));
+        }
         let took = started.elapsed();
         assert!(
-            took > Duration::from_secs(2) && took < Duration::from_secs(8),
-            "{took:?}"
+            took >= Duration::from_secs(3) && took < Duration::from_secs(8),
+            "{version:?} closed after {took:?}"
         );
     }
     // A client that answers stays, and so does one that is too old to be asked.

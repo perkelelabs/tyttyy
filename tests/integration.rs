@@ -1503,23 +1503,37 @@ fn udp_survives_stdio_eof_and_exits_on_close() {
 
 #[test]
 fn remote_serve_bridge_over_udp() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
     let dir = TestDir::new("bridge");
     let bin = bin_path();
     let transport = format!("{} serve", bin.display());
+    // A deadline around recv() alone cannot interrupt a blocked pipe read.
+    let (stdout, writer) = UnixStream::pair().unwrap();
+    let wait = Duration::from_secs(5);
+    stdout.set_read_timeout(Some(wait)).unwrap();
     let mut child = Command::new(&bin)
         .args(["-v", "127.0.0.1", "serve"])
         .env("TYTTYY_STATE_DIR", &dir.path)
         .env("TYTTYY_TRANSPORT", &transport)
         .env("TYTTYY_UDP_HOST", "127.0.0.1")
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(OwnedFd::from(writer))
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
 
     let stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let client = FrontClient::new(Box::new(stdout), Box::new(stdin));
+    let client = FrontClient::new(Box::new(stdout.try_clone().unwrap()), Box::new(stdin));
+    let recv_before = |deadline: Instant| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "bridge deadline expired");
+        stdout.set_read_timeout(Some(left)).unwrap();
+        let frame = client.recv().unwrap().expect("bridge closed");
+        stdout.set_read_timeout(Some(wait)).unwrap();
+        frame
+    };
 
     let hello = client
         .call(ClientRequest::Hello {
@@ -1572,7 +1586,7 @@ fn remote_serve_bridge_over_udp() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut got = Vec::new();
     while Instant::now() < deadline {
-        if let Ok(Some((_, ClientReply::Output { data, .. }))) = client.recv() {
+        if let (_, ClientReply::Output { data, .. }) = recv_before(deadline) {
             got.extend_from_slice(&data);
             if String::from_utf8_lossy(&got).contains("bridge-udp-ok") {
                 break;
@@ -1593,27 +1607,29 @@ fn remote_serve_bridge_over_udp() {
             .unwrap(),
         ClientReply::Ok
     ));
-    assert!(matches!(
-        client
-            .call(ClientRequest::Kill {
-                session: spawned.id.clone(),
-                signal: libc::SIGKILL,
-            })
-            .unwrap(),
-        ClientReply::Ok
-    ));
+    // call() discards unsolicited events. The holder can report the exit before
+    // the front has forwarded the Kill reply, even with no packet reordering.
+    let kill = client
+        .send(ClientRequest::Kill {
+            session: spawned.id.clone(),
+            signal: libc::SIGKILL,
+        })
+        .unwrap();
     let exit_deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if let Ok(Some((_, ClientReply::Event(SessionEvent::Exited { session, .. })))) =
-            client.recv()
-            && session == spawned.id
-        {
-            break;
+    let (mut acknowledged, mut exited) = (false, false);
+    while !acknowledged || !exited {
+        match recv_before(exit_deadline) {
+            (id, reply) if id == kill => {
+                assert_eq!(reply, ClientReply::Ok);
+                acknowledged = true;
+            }
+            (0, ClientReply::Event(SessionEvent::Exited { session, .. }))
+                if session == spawned.id =>
+            {
+                exited = true;
+            }
+            _ => {}
         }
-        assert!(
-            Instant::now() < exit_deadline,
-            "session did not report Exited"
-        );
     }
     assert!(matches!(
         client
