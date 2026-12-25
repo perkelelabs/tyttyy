@@ -15,7 +15,7 @@ Maximum frame payload is `64 MiB`.
 ## Versioning and forward compatibility
 
 - Connections start with `Hello { major: u16, minor: u16 }`.
-- Current version: `major = 1`, `minor = 4`.
+- Current version: `major = 1`, `minor = 3`.
 - Mismatched major version is rejected with `Failed`.
 - Within a major version:
   - Unknown request tags return `Failed("unknown request")`.
@@ -30,7 +30,6 @@ Maximum frame payload is `64 MiB`.
 | `1.1` | Live session migration: holder `HandOff` (tag 13) / `HandedOff` (tag 7, `SCM_RIGHTS`) and `adopt`/`handoff` handshake |
 | `1.2` | `ProcessInfo` (holder tags 14/8, client tags 15/9) and trailing `child_pid: u32` on `Attached` |
 | `1.3` | Streams to a TCP port of the machine (client tags 20 to 23, replies 20 and 110 to 112), `Ping` and `Pong` over a network socket. The holder protocol did not change |
-| `1.4` | Streams of files (`OpenFile`), `Find` and `OpenFiles` (client tags 25 to 27, reply 21), trailing `size: u64` on `Opened` |
 
 A holder says the version of the program that started it. A front must work with each older holder
 of the same major version, because an update leaves the running holders as they are.
@@ -101,9 +100,6 @@ Requests (client -> front):
 | 22 | `StreamCredit` | `stream: u32, bytes: u32` |
 | 23 | `StreamEnd` | `stream: u32, error: Option<str>` |
 | 24 | `Pong` | (empty) |
-| 25 | `OpenFile` | `stream: u32, window: u32, path: str, from: u64, len: u64, follow: bool` |
-| 26 | `Find` | `patterns: Vec<str>` |
-| 27 | `OpenFiles` | `pid: u32` |
 
 The tags 16 and 17, and the replies 10 and 104, were in builds that were never released. Do not
 use them again.
@@ -121,8 +117,7 @@ Replies and unsolicited messages (front -> client):
 | 7 | `History` | no | `session: str, data: bytes` |
 | 8 | `UdpReady` | no | `port: u16, key: [u8; 32]` |
 | 9 | `ProcessInfo` | no | `session: str, child_pid: u32, foreground_pid: u32, foreground_name: Option<str>, foreground_names: Vec<str>, cwd: Option<str>` |
-| 20 | `Opened` | no | `window: u32, size: u64` (trailing `size` optional for 1.3) |
-| 21 | `Files` | no | `files: Vec<{ path: str, is_dir: bool, size: u64, modified_ms: u64 }>` |
+| 20 | `Opened` | no | `window: u32` |
 | 100 | `Output` | yes | `session: str, offset: u64, input_ack: u64, echo_enabled: bool, data: bytes` |
 | 101 | `EchoAck` | yes | `session: str, input_ack: u64, echo_enabled: bool` |
 | 102 | `Resync` | yes | `session: str, offset: u64, snapshot: bytes, echo_enabled: bool, size: PtySize` |
@@ -138,22 +133,17 @@ Replies and unsolicited messages (front -> client):
 
 A client can open streams inside its connection. `OpenPort` connects to a TCP port on `127.0.0.1`,
 else `::1`, of the machine, for example for the web server of a program in a session.
-`OpenFile` gives `len` bytes of a regular file from the byte `from`, or what there is. With `follow`, what
-is added later comes too.
 
 - The client chooses the number of the stream. It can use a number again when both sides ended it.
-- The reply is `Opened` or `Failed`. `window` is how many bytes the client can send at first
-  (0 for a file), `size` is the size of the file. `window` in the request is the same for the front.
+- The reply is `Opened` or `Failed`. `window` is how many bytes the client can send at first,
+  and `window` in the request is the same for the front.
 - **Flow control:** each side sends only what the other one allowed, and `StreamCredit` allows more
   after the data was used. A front ends a stream that got more than it allowed (256 KiB).
 - **Terminals first:** the front writes what is for a terminal before the data of streams, at most 16 KiB
   in one frame. What is already on the way is the sum of the windows, so a client keeps that
   small: `pytty` allows 256 KiB for a stream and about 512 KiB for all.
 - `StreamEnd` without an error: that side sends nothing more, the other one still can. With an error the
-  whole stream is over. A followed file that got shorter or that another file replaced ends with one.
-- A path starts with `/`, with `~` (the home directory) or with `$NAME` (a variable of the front).
-  `Find` gives the files and folders that match, at most 4096: `*` is any part of one name.
-  `OpenFiles` gives the regular files that a process has open.
+  whole stream is over.
 - Streams need a transport that loses nothing. Over UDP the reply is `Failed("unknown request")`. They end
   with the connection.
 

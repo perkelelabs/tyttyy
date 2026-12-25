@@ -204,24 +204,6 @@ impl Client {
         })
     }
 
-    fn open_file(
-        &self,
-        stream: u32,
-        path: &Path,
-        from: u64,
-        len: u64,
-        follow: bool,
-    ) -> ClientReply {
-        self.call(ClientRequest::OpenFile {
-            stream,
-            window: 1 << 16,
-            path: path.to_str().unwrap().to_owned(),
-            from,
-            len,
-            follow,
-        })
-    }
-
     fn give(&self, stream: u32, bytes: u32) {
         let credit = ClientRequest::StreamCredit { stream, bytes };
         self.0.send(credit).unwrap();
@@ -525,65 +507,6 @@ fn an_aborted_stream_closes_the_port() {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-#[test]
-fn a_file_or_a_part_of_it() {
-    let dir = Dir::new();
-    let listener = Listener::open(&dir.0);
-    let client = listener.client();
-    let path = dir.0.join("file");
-    let data: Vec<u8> = (0..1_000_000u32).map(|n| (n % 253) as u8).collect();
-    std::fs::write(&path, &data).unwrap();
-    let opened = client.open_file(1, &path, 0, u64::MAX, false);
-    let size = data.len() as u64;
-    assert_eq!(opened, ClientReply::Opened { window: 0, size });
-    assert!(client.read(1, usize::MAX) == (data.clone(), Some(None)));
-    client.open_file(2, &path, 999_990, 5, false);
-    let part = data[999_990..999_995].to_vec();
-    assert_eq!(client.read(2, usize::MAX), (part, Some(None)));
-    client.open_file(3, &path, 2_000_000, 5, false);
-    assert_eq!(client.read(3, usize::MAX), (Vec::new(), Some(None)));
-    for path in [dir.0.join("none"), dir.0.clone()] {
-        let reply = client.open_file(4, &path, 0, 5, false);
-        assert!(matches!(reply, ClientReply::Failed(_)), "{reply:?}");
-    }
-    let pattern = format!("{}/f*", dir.0.display());
-    match client.call(ClientRequest::Find {
-        patterns: vec![pattern],
-    }) {
-        ClientReply::Files(files) => {
-            assert_eq!(files.len(), 1);
-            assert_eq!((files[0].size, files[0].is_dir), (size, false));
-        }
-        other => panic!("{other:?}"),
-    }
-}
-
-#[test]
-fn a_file_is_followed() {
-    let dir = Dir::new();
-    let listener = Listener::open(&dir.0);
-    let client = listener.client();
-    let path = dir.0.join("log");
-    std::fs::write(&path, "one\n").unwrap();
-    client.open_file(1, &path, 0, u64::MAX, true);
-    assert_eq!(client.read(1, 4).0, b"one\n");
-    let mut log = std::fs::File::options().append(true).open(&path).unwrap();
-    for line in ["two\n", "three\n"] {
-        thread::sleep(Duration::from_millis(300));
-        log.write_all(line.as_bytes()).unwrap();
-        assert_eq!(client.read(1, line.len()).0, line.as_bytes());
-    }
-    log.set_len(2).unwrap();
-    let (_, end) = client.read(1, 1);
-    assert_eq!(end, Some(Some("the file got shorter".into())));
-    client.open_file(1, &path, 2, u64::MAX, true);
-    let new = dir.0.join("new");
-    std::fs::write(&new, "other").unwrap();
-    std::fs::rename(&new, &path).unwrap();
-    let (_, end) = client.read(1, 1);
-    assert_eq!(end, Some(Some("the file was replaced".into())));
-}
-
 /// A network of 2 MB/s between the client and the server.
 fn slow_network(port: u16) -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -741,10 +664,6 @@ fn an_old_server_refuses_what_it_does_not_know() {
     assert_eq!(hello(&front.1, PROTOCOL_MINOR), 2);
     let unknown = ClientReply::Failed(UNKNOWN_REQUEST.into());
     assert_eq!(front.1.open_port(1, 1000, 1), unknown);
-    let find = ClientRequest::Find {
-        patterns: vec!["~".into()],
-    };
-    assert_eq!(front.1.call(find), unknown);
     let session = front.1.spawn("cat");
     front.1.attach(&session);
     front.1.type_line(&session, 1, "works");

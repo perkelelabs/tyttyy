@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use crate::crypto;
-use crate::files;
 use crate::holder;
 use crate::outbox::Outbox;
 use crate::paths;
@@ -26,7 +25,7 @@ use crate::proto::{
     ClientReply, ClientRequest, EVENT_ALL, HolderReply, HolderRequest, PING_MINOR, PROTOCOL_MAJOR,
     PROTOCOL_MINOR, SessionEvent, SessionSummary, UNKNOWN_REQUEST, read_frame, write_frame,
 };
-use crate::streams::{Streams, Target};
+use crate::streams::Streams;
 use crate::udp::{
     self, DIR_CLIENT_TO_SERVER, DIR_SERVER_TO_CLIENT, DatagramKind, Reassembler, ReplayWindow,
     UdpSender,
@@ -585,23 +584,7 @@ fn handle_stream_request(
             stream,
             window,
             port,
-        } => (shared.streams).open(req_id, stream, window, Target::Port(port)),
-        ClientRequest::OpenFile {
-            stream,
-            window,
-            path,
-            from,
-            len,
-            follow,
-        } => {
-            let target = Target::File {
-                path,
-                from,
-                len,
-                follow,
-            };
-            shared.streams.open(req_id, stream, window, target);
-        }
+        } => shared.streams.open_port(req_id, stream, window, port),
         ClientRequest::StreamData { stream, data } => shared.streams.data(stream, data),
         ClientRequest::StreamCredit { stream, bytes } => shared.streams.credit(stream, bytes),
         ClientRequest::StreamEnd { stream, error } => shared.streams.end(stream, error.is_some()),
@@ -915,25 +898,8 @@ fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequ
             },
             Err(msg) => shared.send_client(req_id, ClientReply::Failed(msg)),
         },
-        // A folder can be large or slow: the terminals do not wait for it.
-        ClientRequest::Find { patterns } => {
-            let shared = shared.clone();
-            thread::spawn(move || {
-                shared.send_client(req_id, ClientReply::Files(files::find(&patterns)));
-            });
-        }
-        ClientRequest::OpenFiles { pid } => {
-            let shared = shared.clone();
-            thread::spawn(move || {
-                let reply = match files::open_files(pid) {
-                    Ok(files) => ClientReply::Files(files),
-                    Err(err) => ClientReply::Failed(err.to_string()),
-                };
-                shared.send_client(req_id, reply);
-            });
-        }
         // Only over a transport without streams.
-        ClientRequest::OpenPort { .. } | ClientRequest::OpenFile { .. } => {
+        ClientRequest::OpenPort { .. } => {
             shared.send_client(req_id, ClientReply::Failed(UNKNOWN_REQUEST.into()));
         }
         ClientRequest::StreamData { .. }
