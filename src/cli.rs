@@ -217,7 +217,7 @@ Examples:
 Commands:
   spawn [--name NAME] [--cwd DIR] [--tag K=V]... [--rows N] [--cols N] [--attach|-a] [-- CMD [ARGS...]]
   serve
-  listen [--port 9092] [--owner LOGIN] [--device NAME|ID]... [--devices FILE] [--tailscaled SOCKET]
+  listen [--port 9092] [--owner LOGIN] [--device NAME|ID]... [--devices FILE] [--tailscaled SOCKET] [--trust-host]
   listen [--port 9092] --no-identity-check  (loopback tests only)
   list [--json]
   attach <id-or-name> [--viewer|--readonly] [--detach-keys ctrl-p,ctrl-q|ctrl-]|none]
@@ -398,6 +398,7 @@ fn cmd_listen(host: Option<&str>, args: Vec<String>) -> Result<(), String> {
         devices: Vec::new(),
         devices_file: None,
         tailscaled: None,
+        trust_host: false,
     };
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
@@ -408,6 +409,7 @@ fn cmd_listen(host: Option<&str>, args: Vec<String>) -> Result<(), String> {
             "--device" => config.devices.push(value()?),
             "--devices" => config.devices_file = Some(value()?.into()),
             "--no-identity-check" => config.check_identity = false,
+            "--trust-host" => config.trust_host = true,
             "--tailscaled" => config.tailscaled = Some(value()?.into()),
             other => return Err(format!("unknown flag '{other}'")),
         }

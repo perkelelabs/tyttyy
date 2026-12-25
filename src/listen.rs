@@ -9,7 +9,7 @@ use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,12 @@ pub struct Config {
     pub devices_file: Option<PathBuf>,
     /// The socket of `tailscaled`; `None`: at its usual place.
     pub tailscaled: Option<PathBuf>,
+    /// This is a container with a user namespace: `tailscaled` runs outside of it.
+    pub trust_host: bool,
 }
+
+/// Set once, before the first connection.
+static TRUST_HOST: AtomicBool = AtomicBool::new(false);
 
 struct Guard {
     owner: String,
@@ -48,6 +53,7 @@ struct Guard {
 
 /// Serves until the process ends.
 pub fn run(config: Config) -> io::Result<()> {
+    TRUST_HOST.store(config.trust_host, Ordering::Relaxed);
     let guard = if config.check_identity {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(io::Error::other(
@@ -231,6 +237,10 @@ impl Guard {
 }
 
 pub(crate) fn trusted_uid(uid: u32) -> io::Result<()> {
+    trusted(uid, TRUST_HOST.load(Ordering::Relaxed))
+}
+
+fn trusted(uid: u32, _host: bool) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         // Unmapped users can all appear under the same configurable UID.
@@ -241,7 +251,12 @@ pub(crate) fn trusted_uid(uid: u32) -> io::Result<()> {
             .ok()
             .is_none_or(|value| value == uid)
         {
-            return Err(io::Error::other("ambiguous local user"));
+            return match _host {
+                true => Ok(()),
+                false => Err(io::Error::other(
+                    "the local user is not known here: in a container, see --trust-host",
+                )),
+            };
         }
     }
     if uid == 0 || uid == rustix::process::geteuid().as_raw() {
@@ -558,7 +573,10 @@ mod tests {
             assert!(lookup(&bad).is_err());
         }
         let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid").unwrap();
-        assert!(trusted_uid(overflow.trim().parse().unwrap()).is_err());
+        let overflow = overflow.trim().parse().unwrap();
+        assert!(trusted(overflow, false).is_err());
+        assert!(trusted(overflow, true).is_ok());
+        assert!(trusted(overflow - 1, true).is_err());
     }
 
     #[cfg(target_os = "linux")]

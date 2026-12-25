@@ -107,6 +107,7 @@ refused, so you can connect once and copy the id.
 |---|---|---|
 | `--port` | `9092` | The port on `127.0.0.1` |
 | `--owner` | the user of this device | Required on a tagged host. On an untagged host it must match the local user |
+| `--trust-host` | off | For a rootless container that uses the `tailscaled` of its host. Host users have no number of their own in the container, so root of the host looks the same as any other user there. With this option all of them are trusted, and a user of the container with the overflow number (`nobody`) too |
 | `--device` | none | A name or an id that gets in, in addition to the file. More than one is possible |
 | `--devices` | `~/.config/tyttyy/devices` | Another file with the list. It must exist, else nobody gets in. `pytty` does not read it |
 | `--tailscaled` | the usual places | The Unix socket of `tailscaled` |
