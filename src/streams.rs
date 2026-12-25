@@ -1,17 +1,19 @@
-//! Streams inside the connection of a client: a TCP port on the loopback
-//! of this machine. Each side
+//! Streams inside the connection of a client: a TCP port of this machine, or a file. Each side
 //! sends only as much as the other one allowed (credit), so a slow reader holds no memory and a
 //! fast one does not fill the connection.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 
+use crate::files;
 use crate::outbox::Outbox;
 use crate::proto::ClientReply;
 
@@ -21,6 +23,20 @@ const CHUNK: usize = 16 << 10;
 const WINDOW: u32 = 256 << 10;
 const MAX_STREAMS: usize = 256;
 const CONNECT_WAIT: Duration = Duration::from_secs(5);
+/// How often a followed file is looked at.
+const FOLLOW_WAIT: Duration = Duration::from_millis(200);
+
+/// What a stream is connected to.
+pub enum Target {
+    /// A TCP port on the loopback.
+    Port(u16),
+    File {
+        path: String,
+        from: u64,
+        len: u64,
+        follow: bool,
+    },
+}
 
 #[derive(Default)]
 struct State {
@@ -75,13 +91,14 @@ impl Streams {
     }
 
     /// Opens a stream on a thread of its own, which also sends the reply.
-    pub fn open_port(self: &Arc<Self>, req_id: u64, id: u32, window: u32, port: u16) {
+    pub fn open(self: &Arc<Self>, req_id: u64, id: u32, window: u32, target: Target) {
         let refuse = |why: &str| self.out.push(req_id, ClientReply::Failed(why.to_owned()));
         let stream = Arc::new(Stream {
             id,
             socket: OnceLock::new(),
             state: Mutex::new(State {
                 credit: u64::from(window),
+                input_ended: matches!(target, Target::File { .. }),
                 ..State::default()
             }),
             changed: Condvar::new(),
@@ -100,7 +117,16 @@ impl Streams {
         let started = thread::Builder::new()
             .name("tyttyy-stream".into())
             .spawn(move || {
-                if let Err(err) = streams.port(req_id, &stream, port) {
+                let opened = match target {
+                    Target::Port(port) => streams.port(req_id, &stream, port),
+                    Target::File {
+                        path,
+                        from,
+                        len,
+                        follow,
+                    } => streams.file(req_id, &stream, &path, from, len, follow),
+                };
+                if let Err(err) = opened {
                     streams.remove(&stream);
                     streams
                         .out
@@ -198,12 +224,17 @@ impl Streams {
         }
     }
 
-    /// Sends what comes from the port until its end. An error ends the stream.
-    fn output(&self, stream: &Arc<Stream>, mut from: TcpStream) {
+    /// Sends what `read` gives until it gives nothing. An error ends the stream.
+    fn output(
+        &self,
+        stream: &Arc<Stream>,
+        mut read: impl FnMut(&mut [u8]) -> io::Result<Option<usize>>,
+    ) {
         let mut buf = vec![0; CHUNK];
         while let Some(most) = stream.credit() {
-            match from.read(&mut buf[..most]) {
-                Ok(0) => {
+            match read(&mut buf[..most]) {
+                Ok(None) => {}
+                Ok(Some(0)) => {
                     stream.state.lock().output_ended = true;
                     self.out.push_bulk(ClientReply::StreamEnd {
                         stream: stream.id,
@@ -212,7 +243,7 @@ impl Streams {
                     self.remove_ended(stream);
                     return;
                 }
-                Ok(n) => {
+                Ok(Some(n)) => {
                     let mut state = stream.state.lock();
                     if state.closed {
                         return;
@@ -242,13 +273,17 @@ impl Streams {
         }
     }
 
+    fn opened(&self, req_id: u64, window: u32, size: u64) {
+        self.out.push(req_id, ClientReply::Opened { window, size });
+    }
+
     fn port(self: &Arc<Self>, req_id: u64, stream: &Arc<Stream>, port: u16) -> io::Result<()> {
         let connect =
             |ip: IpAddr| TcpStream::connect_timeout(&SocketAddr::new(ip, port), CONNECT_WAIT);
         let socket = connect(Ipv4Addr::LOCALHOST.into())
             .or_else(|err| connect(Ipv6Addr::LOCALHOST.into()).map_err(|_| err))?;
         socket.set_nodelay(true)?;
-        let (from, to) = (socket.try_clone()?, socket.try_clone()?);
+        let (mut from, to) = (socket.try_clone()?, socket.try_clone()?);
         let _ = stream.socket.set(socket);
         if stream.state.lock().closed {
             // The client did not wait for the port.
@@ -258,9 +293,8 @@ impl Streams {
         thread::Builder::new()
             .name("tyttyy-stream-in".into())
             .spawn(move || streams.input(&input, to))?;
-        self.out
-            .push(req_id, ClientReply::Opened { window: WINDOW });
-        self.output(stream, from);
+        self.opened(req_id, WINDOW, 0);
+        self.output(stream, |buf| from.read(buf).map(Some));
         Ok(())
     }
 
@@ -298,5 +332,56 @@ impl Streams {
         }
         let _ = to.shutdown(Shutdown::Write);
         self.remove_ended(stream);
+    }
+
+    fn file(
+        &self,
+        req_id: u64,
+        stream: &Arc<Stream>,
+        path: &str,
+        from: u64,
+        len: u64,
+        follow: bool,
+    ) -> io::Result<()> {
+        let path = files::expand(path).ok_or(io::ErrorKind::NotFound)?;
+        // Without a wait for the writer of a pipe.
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::other("not a regular file"));
+        }
+        if follow && from > meta.len() {
+            return Err(io::Error::other("the file is shorter"));
+        }
+        file.seek(SeekFrom::Start(from))?;
+        self.opened(req_id, 0, meta.len());
+        let (mut at, mut left) = (from, len);
+        self.output(stream, |buf| {
+            let most = left.min(buf.len() as u64) as usize;
+            let n = file.read(&mut buf[..most])?;
+            at += n as u64;
+            left -= n as u64;
+            if n > 0 || left == 0 || !follow {
+                return Ok(Some(n));
+            }
+            if file.metadata()?.len() < at {
+                return Err(io::Error::other("the file got shorter"));
+            }
+            // A file that was removed can come back; only another one in its place is an end.
+            let now = std::fs::metadata(&path).ok();
+            if now.is_some_and(|now| (now.dev(), now.ino()) != (meta.dev(), meta.ino())) {
+                return Err(io::Error::other("the file was replaced"));
+            }
+            let mut state = stream.state.lock();
+            if !state.closed {
+                // Credit or an end can also wake it.
+                stream.changed.wait_for(&mut state, FOLLOW_WAIT);
+            }
+            Ok(None)
+        });
+        Ok(())
     }
 }

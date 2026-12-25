@@ -23,7 +23,7 @@ use rustix::net::{
 use crate::osc::{BlockedKind, ProgramState, ProgramStatusReport};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 3;
+pub const PROTOCOL_MINOR: u16 = 4;
 /// The first minor version whose clients answer a ping.
 pub const PING_MINOR: u64 = 3;
 
@@ -170,6 +170,14 @@ impl SessionEvent {
             | Self::AttachedChanged { session, .. } => session,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileInfo {
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_ms: u64,
 }
 
 /// A raw decoded frame.
@@ -1295,6 +1303,22 @@ pub enum ClientRequest {
     },
     /// The answer to [`ClientReply::Ping`].
     Pong,
+    /// A stream of `len` bytes of a file, or what there is, from the byte `from`. With `follow`
+    /// it goes on when the file grows.
+    OpenFile {
+        stream: u32,
+        window: u32,
+        path: String,
+        from: u64,
+        len: u64,
+        follow: bool,
+    },
+    Find {
+        patterns: Vec<String>,
+    },
+    OpenFiles {
+        pid: u32,
+    },
 }
 
 impl ClientRequest {
@@ -1417,6 +1441,30 @@ impl ClientRequest {
                 23
             }
             Self::Pong => 24,
+            Self::OpenFile {
+                stream,
+                window,
+                path,
+                from,
+                len,
+                follow,
+            } => {
+                e.u32(*stream);
+                e.u32(*window);
+                e.str(path);
+                e.u64(*from);
+                e.u64(*len);
+                e.bool(*follow);
+                25
+            }
+            Self::Find { patterns } => {
+                e.str_vec(patterns);
+                26
+            }
+            Self::OpenFiles { pid } => {
+                e.u32(*pid);
+                27
+            }
         };
         (tag, e.finish())
     }
@@ -1501,6 +1549,18 @@ impl ClientRequest {
                 error: d.opt_str()?,
             },
             24 => Self::Pong,
+            25 => Self::OpenFile {
+                stream: d.u32()?,
+                window: d.u32()?,
+                path: d.str()?,
+                from: d.u64()?,
+                len: d.u64()?,
+                follow: d.bool()?,
+            },
+            26 => Self::Find {
+                patterns: d.str_vec()?,
+            },
+            27 => Self::OpenFiles { pid: d.u32()? },
             _ => return Ok(None),
         };
         Ok(Some(req))
@@ -1564,10 +1624,12 @@ pub enum ClientReply {
         size: PtySize,
     },
     Event(SessionEvent),
-    /// `window`: how much the client can send at first.
+    /// `window`: how much the client can send at first. `size`: of the file.
     Opened {
         window: u32,
+        size: u64,
     },
+    Files(Vec<FileInfo>),
     StreamData {
         stream: u32,
         data: Vec<u8>,
@@ -1699,9 +1761,20 @@ impl ClientReply {
                 e.event(event);
                 103
             }
-            Self::Opened { window } => {
+            Self::Opened { window, size } => {
                 e.u32(*window);
+                e.u64(*size);
                 20
+            }
+            Self::Files(files) => {
+                e.u32(files.len() as u32);
+                for file in files {
+                    e.str(&file.path);
+                    e.bool(file.is_dir);
+                    e.u64(file.size);
+                    e.u64(file.modified_ms);
+                }
+                21
             }
             Self::StreamData { stream, data } => {
                 e.u32(*stream);
@@ -1792,7 +1865,23 @@ impl ClientReply {
                 size: d.size()?,
             },
             103 => Self::Event(d.event()?),
-            20 => Self::Opened { window: d.u32()? },
+            20 => Self::Opened {
+                window: d.u32()?,
+                size: if d.remaining() >= 8 { d.u64()? } else { 0 },
+            },
+            21 => {
+                let count = d.u32()? as usize;
+                let mut files = Vec::with_capacity(count.min(1024));
+                for _ in 0..count {
+                    files.push(FileInfo {
+                        path: d.str()?,
+                        is_dir: d.bool()?,
+                        size: d.u64()?,
+                        modified_ms: d.u64()?,
+                    });
+                }
+                Self::Files(files)
+            }
             110 => Self::StreamData {
                 stream: d.u32()?,
                 data: d.bytes()?,
@@ -1889,6 +1978,14 @@ mod tests {
                 window,
                 port: 8094,
             },
+            ClientRequest::OpenFile {
+                stream,
+                window,
+                path: "~/a".into(),
+                from: 5,
+                len: u64::MAX,
+                follow: true,
+            },
             ClientRequest::StreamData {
                 stream,
                 data: b"x".to_vec(),
@@ -1898,13 +1995,23 @@ mod tests {
                 stream,
                 error: error.clone(),
             },
+            ClientRequest::Find {
+                patterns: vec!["~/*".into()],
+            },
+            ClientRequest::OpenFiles { pid: 1 },
             ClientRequest::Pong,
         ] {
             let (tag, body) = request.encode();
             assert_eq!(ClientRequest::decode(tag, &body).unwrap(), Some(request));
         }
         for reply in [
-            ClientReply::Opened { window },
+            ClientReply::Opened { window, size: 3 },
+            ClientReply::Files(vec![FileInfo {
+                path: "/a".into(),
+                is_dir: true,
+                size: 1,
+                modified_ms: 2,
+            }]),
             ClientReply::StreamData {
                 stream,
                 data: b"x".to_vec(),
