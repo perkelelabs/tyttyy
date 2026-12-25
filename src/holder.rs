@@ -869,6 +869,31 @@ fn serve_client(
     }
 }
 
+/// Passes input on to the program, if that is the `decision`, and replies.
+fn write_input(
+    shared: &HolderShared,
+    handle: &ClientHandle,
+    req_id: u64,
+    decision: InputDecision,
+    data: &[u8],
+) {
+    if decision == InputDecision::Accept {
+        shared.write_pty(data);
+    }
+    if matches!(decision, InputDecision::Accept | InputDecision::NotActive) {
+        pty::ring_wake(&shared.wake_tx);
+    }
+    if req_id != 0 {
+        handle.push_reply(
+            req_id,
+            match decision {
+                InputDecision::NotWriter => HolderReply::Failed("not the session writer".into()),
+                _ => HolderReply::Ok,
+            },
+        );
+    }
+}
+
 fn handle_holder_request(
     shared: &HolderShared,
     client_id: u64,
@@ -995,28 +1020,19 @@ fn handle_holder_request(
                 }
                 d
             };
-            match decision {
-                InputDecision::Accept => {
-                    shared.write_pty(&data);
-                    pty::ring_wake(&shared.wake_tx);
-                    if req_id != 0 {
-                        handle.push_reply(req_id, HolderReply::Ok);
-                    }
+            write_input(shared, handle, req_id, decision, &data);
+        }
+        HolderRequest::Answer { seq, data } => {
+            let decision = {
+                let mut inner = shared.inner.lock();
+                let d = inner.sm.accept_answer(client_id, seq);
+                // The client sends it again until it is acknowledged.
+                if matches!(d, InputDecision::Accept | InputDecision::NotActive) {
+                    inner.sm.note_input_written(seq, Instant::now());
                 }
-                InputDecision::Duplicate => {
-                    if req_id != 0 {
-                        handle.push_reply(req_id, HolderReply::Ok);
-                    }
-                }
-                InputDecision::NotWriter => {
-                    if req_id != 0 {
-                        handle.push_reply(
-                            req_id,
-                            HolderReply::Failed("not the session writer".into()),
-                        );
-                    }
-                }
-            }
+                d
+            };
+            write_input(shared, handle, req_id, decision, &data);
         }
         HolderRequest::Resize { seq, size } => {
             let decision = {
@@ -1035,7 +1051,7 @@ fn handle_holder_request(
                         handle.push_reply(req_id, HolderReply::Ok);
                     }
                 }
-                InputDecision::Duplicate => {
+                InputDecision::Duplicate | InputDecision::NotActive => {
                     if req_id != 0 {
                         handle.push_reply(req_id, HolderReply::Ok);
                     }
@@ -1232,7 +1248,8 @@ fn dial_holder(path: &Path) -> io::Result<UnixStream> {
 }
 
 /// Connect to an existing holder socket, verify peer UID, and perform the `Hello` handshake.
-pub fn connect_holder(path: &Path) -> io::Result<(UnixStream, String)> {
+/// Returns the session and the minor version of the holder too.
+pub fn connect_holder(path: &Path) -> io::Result<(UnixStream, String, u16)> {
     let stream = dial_holder(path)?;
     paths::check_peer_uid(&stream)?;
     stream.set_read_timeout(Some(DISCOVERY_TIMEOUT))?;
@@ -1248,12 +1265,14 @@ pub fn connect_holder(path: &Path) -> io::Result<(UnixStream, String)> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "holder closed on hello"))?;
     match HolderReply::decode(frame.tag, &frame.body)? {
         Some(HolderReply::Hello {
-            major, session_id, ..
+            major,
+            minor,
+            session_id,
         }) if major == PROTOCOL_MAJOR => {
             // An attached session can stay quiet indefinitely.
             stream.set_read_timeout(None)?;
             stream.set_write_timeout(Some(HOLDER_TIMEOUT))?;
-            Ok((stream, session_id))
+            Ok((stream, session_id, minor))
         }
         Some(HolderReply::Failed(msg)) => Err(io::Error::other(msg)),
         _ => Err(io::Error::new(
@@ -1265,7 +1284,7 @@ pub fn connect_holder(path: &Path) -> io::Result<(UnixStream, String)> {
 
 /// Query a holder's `SessionSummary` with a short one-shot connection.
 pub fn query_holder_info(path: &Path) -> io::Result<SessionSummary> {
-    let (stream, _) = connect_holder(path)?;
+    let (stream, ..) = connect_holder(path)?;
     stream.set_read_timeout(Some(DISCOVERY_TIMEOUT))?;
     let mut w = BufWriter::new(stream.try_clone()?);
     let (tag, body) = HolderRequest::Info.encode();
@@ -1418,7 +1437,7 @@ pub fn spawn_adopted_holder_process(
 /// Request live handoff from an existing holder socket, returning `HolderReply::HandedOff`
 /// and the transferred PTY master descriptor.
 pub fn handoff_holder_socket(path: &Path) -> io::Result<(HolderReply, OwnedFd)> {
-    let (stream, _) = connect_holder(path)?;
+    let (stream, ..) = connect_holder(path)?;
     let (tag, body) = HolderRequest::HandOff.encode();
     let mut w = BufWriter::new(stream.try_clone()?);
     write_frame(&mut w, tag, 3, &body)?;

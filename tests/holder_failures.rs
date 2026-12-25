@@ -63,7 +63,7 @@ fn failed_handoff_keeps_the_pty_and_its_writer() {
         assert!(Instant::now() < deadline, "holder did not start");
         thread::sleep(Duration::from_millis(10));
     }
-    let (mut writer, _) = holder::connect_holder(&path).unwrap();
+    let (mut writer, ..) = holder::connect_holder(&path).unwrap();
     assert_eq!(writer.read_timeout().unwrap(), None);
     writer
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -80,7 +80,7 @@ fn failed_handoff_keeps_the_pty_and_its_writer() {
     assert_eq!(read_frame(&mut writer).unwrap().unwrap().req_id, 2);
 
     // The request reaches the holder, but the reply with the master fd cannot be sent.
-    let (mut receiver, _) = holder::connect_holder(&path).unwrap();
+    let (mut receiver, ..) = holder::connect_holder(&path).unwrap();
     receiver.shutdown(Shutdown::Read).unwrap();
     let (tag, body) = HolderRequest::HandOff.encode();
     write_frame(&mut receiver, tag, 3, &body).unwrap();

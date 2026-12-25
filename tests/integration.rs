@@ -655,7 +655,7 @@ fn slow_client_triggers_resync_without_stalling_pty() {
     // Attach a direct holder viewer socket and confirm Attached before triggering the flood,
     // then stop reading so its outbound queue overflows.
     let sock = tyttyy::paths::socket_path(&dir.path, &id);
-    let (stream, _) = holder::connect_holder(&sock).unwrap();
+    let (stream, ..) = holder::connect_holder(&sock).unwrap();
     let mut w = BufWriter::new(stream.try_clone().unwrap());
     let (tag, body) = HolderRequest::Attach {
         role: Role::Viewer,

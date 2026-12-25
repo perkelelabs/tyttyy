@@ -21,4 +21,9 @@ through it (plus a lightweight OSC 7501 sniffer).
 - `tyttyy history` and `tyttyy wait` work when no UI client is attached.
 - Every output byte is parsed in the holder as well as in attached graphical clients.
 - While no writer is attached, the holder answers VT queries itself so programs do not
-  block; while a writer is attached, only the writer answers to avoid duplicate replies.
+  block; while a writer is attached, the holder leaves the answer to it.
+- With several writers each of their terminals answers. Since protocol 1.4 they send that as `Answer`
+  and not as `Input`, and the holder passes on only the answers of the active writer, the one that the
+  user used last ([protocol](../protocol.md#input-and-answers)). The holder does not answer in its
+  place although it could parse the query: it does not know the colors, the focus or the clipboard
+  of the terminal that the user looks at.

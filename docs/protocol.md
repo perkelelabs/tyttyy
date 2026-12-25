@@ -15,7 +15,7 @@ Maximum frame payload is `64 MiB`.
 ## Versioning and forward compatibility
 
 - Connections start with `Hello { major: u16, minor: u16 }`.
-- Current version: `major = 1`, `minor = 3`.
+- Current version: `major = 1`, `minor = 4`.
 - Mismatched major version is rejected with `Failed`.
 - Within a major version:
   - Unknown request tags return `Failed("unknown request")`.
@@ -30,6 +30,7 @@ Maximum frame payload is `64 MiB`.
 | `1.1` | Live session migration: holder `HandOff` (tag 13) / `HandedOff` (tag 7, `SCM_RIGHTS`) and `adopt`/`handoff` handshake |
 | `1.2` | `ProcessInfo` (holder tags 14/8, client tags 15/9) and trailing `child_pid: u32` on `Attached` |
 | `1.3` | Streams to a TCP port of the machine (client tags 20 to 23, replies 20 and 110 to 112), `Ping` and `Pong` over a network socket. The holder protocol did not change |
+| `1.4` | `Answer` (holder tag 15, client tag 18): only the terminal of the active client answers the program |
 
 A holder says the version of the program that started it. A front must work with each older holder
 of the same major version, because an update leaves the running holders as they are.
@@ -59,6 +60,7 @@ Requests (client -> holder):
 | 12 | `Subscribe` | `enabled: bool` |
 | 13 | `HandOff` | (empty) |
 | 14 | `ProcessInfo` | (empty) |
+| 15 | `Answer` | `seq: u64, data: bytes` |
 
 Replies and unsolicited messages (holder -> client):
 
@@ -98,13 +100,14 @@ Requests (client -> front):
 | 13 | `Forget` | `session: str` |
 | 14 | `OpenUdp` | `bind_ip: Option<str>` |
 | 15 | `ProcessInfo` | `session: str` |
+| 18 | `Answer` | `session: str, seq: u64, data: bytes` |
 | 20 | `OpenPort` | `stream: u32, window: u32, port: u16` |
 | 21 | `StreamData` | `stream: u32, data: bytes` |
 | 22 | `StreamCredit` | `stream: u32, bytes: u32` |
 | 23 | `StreamEnd` | `stream: u32, error: Option<str>` |
 | 24 | `Pong` | (empty) |
 
-The tags 16 and 17, and the replies 10 and 104, were in builds that were never released. Do not
+The tags 16, 17 and 25 to 27, and the replies 10 and 104, were in builds that were never released. Do not
 use them again.
 
 Replies and unsolicited messages (front -> client):
@@ -131,6 +134,39 @@ Replies and unsolicited messages (front -> client):
 | 113 | `Ping` | yes | (empty) |
 
 `SessionSummary` never contains `env`.
+
+## Input and answers
+
+`Input` is for what the user does: keys, pastes, mouse reports. `Answer` is for bytes that the
+terminal emulator of the client makes by itself: the replies to queries (cursor position, device
+attributes, colors, version), focus reports, the clipboard for OSC 52. The terminal of each
+attached client sees the query and answers it, but the program must get one answer: it takes a
+second one as keys.
+
+- The holder passes on an `Answer` only from the **active writer**: the one that sent the last `Input`
+  or `Resize`. When it detaches or its connection ends, the one that was active before it takes over. A
+  writer that never sent either comes last, the newest one after the older ones. A client that
+  attaches again with the same `client_key` takes the place of its old connection.
+- `Answer` and `Input` share one sequence of `seq`, so their order stays, and both are acknowledged,
+  repeated and deduplicated in the same way. An answer that is not passed on is acknowledged too, and
+  its reply is `Ok`.
+- An `Answer` does not make a client active. A focus report does not either: send a `Resize` before it
+  when the view gets the focus.
+- While no writer is attached, the holder answers.
+
+**Older versions:** a client sends `Answer` only to a front of version 1.4, else `Input`. The front
+does the same with an older holder, so the client does not need to know the version of the holder.
+An `Input` always goes to the program. Thus these behave as before 1.4:
+
+- A session whose holder is older: its program gets the answers of all clients until the
+  session ends. An update never replaces a running holder.
+- A client before 1.4, and `tyttyy attach`, which cannot tell the answers of its terminal from the
+  keys: what it sends always goes to the program and makes it the active writer.
+
+**Limit:** the holder does not know which query an answer is for. When another client becomes active
+while an answer is on the way, the program can get no answer to that query, or two. An active client
+that is gone without a word answers nothing until its connection ends (60 seconds without a `Pong` over
+a network socket) or the user types in another one.
 
 ## Streams
 

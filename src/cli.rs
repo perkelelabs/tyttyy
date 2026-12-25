@@ -924,7 +924,7 @@ fn attach_session(
     detach_keys: Vec<u8>,
 ) -> Result<(), String> {
     let (id, sock_path) = front::resolve_session_socket(state_dir, target)?;
-    let (stream, _) = holder::connect_holder(&sock_path).map_err(|e| e.to_string())?;
+    let (stream, ..) = holder::connect_holder(&sock_path).map_err(|e| e.to_string())?;
     let read_stream = stream.try_clone().map_err(|e| e.to_string())?;
     let writer = Arc::new(Mutex::new(BufWriter::new(stream)));
     let next_seq = Arc::new(AtomicU64::new(1));
@@ -1266,7 +1266,7 @@ fn cmd_send(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(
 
     let dir = paths::state_dir().map_err(|e| e.to_string())?;
     let (_, path) = front::resolve_session_socket(&dir, &session_target)?;
-    let (stream, _) = holder::connect_holder(&path).map_err(|e| e.to_string())?;
+    let (stream, ..) = holder::connect_holder(&path).map_err(|e| e.to_string())?;
     let mut w = BufWriter::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut r = BufReader::new(stream);
 
@@ -1368,7 +1368,7 @@ fn cmd_wait(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(
 
     let dir = paths::state_dir().map_err(|e| e.to_string())?;
     let (_, path) = front::resolve_session_socket(&dir, &session_target)?;
-    let (stream, _) = holder::connect_holder(&path).map_err(|e| e.to_string())?;
+    let (stream, ..) = holder::connect_holder(&path).map_err(|e| e.to_string())?;
     stream
         .set_read_timeout(Some(Duration::from_millis(200)))
         .map_err(|e| e.to_string())?;
@@ -1555,7 +1555,7 @@ fn cmd_tail(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(
 
     let dir = paths::state_dir().map_err(|e| e.to_string())?;
     let (_, path) = front::resolve_session_socket(&dir, &session_target)?;
-    let (stream, _) = holder::connect_holder(&path).map_err(|e| e.to_string())?;
+    let (stream, ..) = holder::connect_holder(&path).map_err(|e| e.to_string())?;
     let mut w = BufWriter::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut r = BufReader::new(stream);
 

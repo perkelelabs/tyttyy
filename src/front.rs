@@ -24,8 +24,9 @@ use crate::holder;
 use crate::outbox::Outbox;
 use crate::paths;
 use crate::proto::{
-    ClientReply, ClientRequest, EVENT_ALL, HolderReply, HolderRequest, PING_MINOR, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, SessionEvent, SessionSummary, UNKNOWN_REQUEST, read_frame, write_frame,
+    ANSWER_MINOR, ClientReply, ClientRequest, EVENT_ALL, HolderReply, HolderRequest, PING_MINOR,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, SessionEvent, SessionSummary, UNKNOWN_REQUEST, read_frame,
+    write_frame,
 };
 use crate::streams::Streams;
 use crate::udp::{
@@ -166,6 +167,7 @@ fn watch_peer(shared: Arc<FrontShared>, socket: Arc<TcpStream>, every: Duration)
 
 struct HolderLink {
     session_id: String,
+    minor: u16,
     stream: UnixStream,
     writer: Mutex<BufWriter<UnixStream>>,
     next_req: AtomicU64,
@@ -341,9 +343,10 @@ impl FrontShared {
     }
 
     fn connect_socket(self: &Arc<Self>, sock_path: &Path) -> io::Result<Arc<HolderLink>> {
-        let (stream, session_id) = holder::connect_holder(sock_path)?;
+        let (stream, session_id, minor) = holder::connect_holder(sock_path)?;
         let link = Arc::new(HolderLink {
             session_id: session_id.clone(),
+            minor,
             stream: stream.try_clone()?,
             writer: Mutex::new(BufWriter::new(stream)),
             next_req: AtomicU64::new(10),
@@ -714,6 +717,35 @@ fn handle_stream_request(
     None
 }
 
+/// Sends input or an answer to the holder of a session. It waits only when the client wants
+/// a reply.
+fn pass_input(
+    shared: &Arc<FrontShared>,
+    req_id: u64,
+    session: &str,
+    request: impl FnOnce(&HolderLink) -> HolderRequest,
+) {
+    let link = match shared.get_or_connect(session) {
+        Ok(link) => link,
+        Err(msg) => {
+            if req_id != 0 {
+                shared.send_client(req_id, ClientReply::Failed(msg));
+            }
+            return;
+        }
+    };
+    if req_id == 0 {
+        let _ = link.send_no_wait(request(&link));
+        return;
+    }
+    let reply = match link.call(request(&link)) {
+        Ok(HolderReply::Failed(msg)) => ClientReply::Failed(msg),
+        Ok(_) => ClientReply::Ok,
+        Err(err) => ClientReply::Failed(err.to_string()),
+    };
+    shared.send_client(req_id, reply);
+}
+
 fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequest) {
     match req {
         ClientRequest::Hello { major, minor } => {
@@ -858,29 +890,21 @@ fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequ
             },
             Err(msg) => shared.send_client(req_id, ClientReply::Failed(msg)),
         },
-        ClientRequest::Input { session, seq, data } => match shared.get_or_connect(&session) {
-            Ok(link) => {
-                if req_id == 0 {
-                    let _ = link.send_no_wait(HolderRequest::Input { seq, data });
+        ClientRequest::Input { session, seq, data } => {
+            pass_input(shared, req_id, &session, |_| HolderRequest::Input {
+                seq,
+                data,
+            });
+        }
+        ClientRequest::Answer { session, seq, data } => {
+            pass_input(shared, req_id, &session, |link| {
+                if link.minor >= ANSWER_MINOR {
+                    HolderRequest::Answer { seq, data }
                 } else {
-                    match link.call(HolderRequest::Input { seq, data }) {
-                        Ok(HolderReply::Ok) => shared.send_client(req_id, ClientReply::Ok),
-                        Ok(HolderReply::Failed(msg)) => {
-                            shared.send_client(req_id, ClientReply::Failed(msg))
-                        }
-                        Ok(_) => shared.send_client(req_id, ClientReply::Ok),
-                        Err(err) => {
-                            shared.send_client(req_id, ClientReply::Failed(err.to_string()))
-                        }
-                    }
+                    HolderRequest::Input { seq, data }
                 }
-            }
-            Err(msg) => {
-                if req_id != 0 {
-                    shared.send_client(req_id, ClientReply::Failed(msg));
-                }
-            }
-        },
+            });
+        }
         ClientRequest::Resize { session, seq, size } => match shared.get_or_connect(&session) {
             Ok(link) => {
                 if req_id == 0 {
@@ -1169,7 +1193,7 @@ fn watch_sessions_dir(shared: Arc<FrontShared>) {
 
 /// Convenience helper for one-shot holder RPC calls from the CLI.
 pub fn call_holder(path: &Path, req: HolderRequest) -> io::Result<HolderReply> {
-    let (stream, _) = holder::connect_holder(path)?;
+    let (stream, ..) = holder::connect_holder(path)?;
     stream.set_read_timeout(Some(holder::HOLDER_TIMEOUT))?;
     let mut w = BufWriter::new(stream.try_clone()?);
     let (tag, body) = req.encode();
@@ -1265,6 +1289,7 @@ mod tests {
         let (stream, mut peer) = UnixStream::pair().unwrap();
         let link = Arc::new(HolderLink {
             session_id: "old".into(),
+            minor: PROTOCOL_MINOR,
             stream: stream.try_clone().unwrap(),
             writer: Mutex::new(BufWriter::new(stream)),
             next_req: AtomicU64::new(1),

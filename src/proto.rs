@@ -23,9 +23,11 @@ use rustix::net::{
 use crate::osc::{BlockedKind, ProgramState, ProgramStatusReport};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 3;
+pub const PROTOCOL_MINOR: u16 = 4;
 /// The first minor version whose clients answer a ping.
 pub const PING_MINOR: u64 = 3;
+/// The first minor version with `Answer`, of fronts and of holders.
+pub const ANSWER_MINOR: u16 = 4;
 
 /// Maximum payload size of one frame (64 MiB).
 pub const MAX_FRAME: usize = 64 << 20;
@@ -796,6 +798,11 @@ pub enum HolderRequest {
     },
     HandOff,
     ProcessInfo,
+    /// Like `Input`, for bytes that the terminal of the client made and not its user.
+    Answer {
+        seq: u64,
+        data: Vec<u8>,
+    },
 }
 
 impl HolderRequest {
@@ -856,6 +863,11 @@ impl HolderRequest {
             }
             Self::HandOff => 13,
             Self::ProcessInfo => 14,
+            Self::Answer { seq, data } => {
+                e.u64(*seq);
+                e.bytes(data);
+                15
+            }
         };
         (tag, e.finish())
     }
@@ -899,6 +911,10 @@ impl HolderRequest {
             12 => Self::Subscribe { enabled: d.bool()? },
             13 => Self::HandOff,
             14 => Self::ProcessInfo,
+            15 => Self::Answer {
+                seq: d.u64()?,
+                data: d.bytes()?,
+            },
             _ => return Ok(None),
         };
         Ok(Some(req))
@@ -1259,6 +1275,12 @@ pub enum ClientRequest {
         seq: u64,
         data: Vec<u8>,
     },
+    /// Like `Input`, for bytes that the terminal of the client made and not its user.
+    Answer {
+        session: String,
+        seq: u64,
+        data: Vec<u8>,
+    },
     Resize {
         session: String,
         seq: u64,
@@ -1366,6 +1388,12 @@ impl ClientRequest {
                 e.u64(*seq);
                 e.bytes(data);
                 6
+            }
+            Self::Answer { session, seq, data } => {
+                e.str(session);
+                e.u64(*seq);
+                e.bytes(data);
+                18
             }
             Self::Resize { session, seq, size } => {
                 e.str(session);
@@ -1501,6 +1529,11 @@ impl ClientRequest {
                 bind_ip: d.opt_str()?,
             },
             15 => Self::ProcessInfo { session: d.str()? },
+            18 => Self::Answer {
+                session: d.str()?,
+                seq: d.u64()?,
+                data: d.bytes()?,
+            },
             20 => Self::OpenPort {
                 stream: d.u32()?,
                 window: d.u32()?,

@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use crate::proto::{
-    ClientReply, ClientRequest, PROTOCOL_MAJOR, PROTOCOL_MINOR, read_frame, write_frame,
+    ANSWER_MINOR, ClientReply, ClientRequest, PROTOCOL_MAJOR, PROTOCOL_MINOR, read_frame,
+    write_frame,
 };
 use crate::udp::{
     self, DIR_CLIENT_TO_SERVER, DIR_SERVER_TO_CLIENT, DatagramKind, Reassembler, ReplayWindow,
@@ -112,8 +113,9 @@ fn is_roam_error(res: &io::Result<()>) -> bool {
 
 #[derive(Clone, Debug)]
 struct UnackedInput {
+    /// `Input` or `Answer`.
+    request: ClientRequest,
     seq: u64,
-    data: Vec<u8>,
     last_sent: Instant,
 }
 
@@ -131,6 +133,7 @@ pub struct RemoteFront {
     child: Mutex<Option<Child>>,
     stdin: Mutex<Option<BufWriter<ChildStdin>>>,
     udp: Option<Arc<UdpClient>>,
+    server_minor: u16,
     next_req: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, Sender<ClientReply>>>>,
     events_rx: Mutex<Receiver<ClientReply>>,
@@ -182,11 +185,11 @@ impl RemoteFront {
         }
         .encode();
         write_frame(&mut writer, tag, 1, &body).map_err(|e| format!("hello write: {e}"))?;
-        match read_reply_for(&mut reader, 1)? {
-            ClientReply::Hello { major, .. } if major == PROTOCOL_MAJOR => {}
+        let server_minor = match read_reply_for(&mut reader, 1)? {
+            ClientReply::Hello { major, minor } if major == PROTOCOL_MAJOR => minor,
             ClientReply::Failed(msg) => return Err(msg),
             _ => return Err("unexpected hello reply from remote tyttyy".into()),
-        }
+        };
 
         // Optional encrypted UDP upgrade.
         let udp = if allow_udp {
@@ -230,6 +233,7 @@ impl RemoteFront {
                 child: Mutex::new(Some(child)),
                 stdin: Mutex::new(Some(writer)),
                 udp,
+                server_minor,
                 next_req: AtomicU64::new(10),
                 pending,
                 events_rx: Mutex::new(events_rx),
@@ -319,40 +323,40 @@ impl RemoteFront {
         })
     }
 
-    /// Record an input for UDP retransmission until acknowledged by `input_ack`.
+    /// Send input that is repeated over UDP until `input_ack` acknowledges it.
     pub fn send_reliable_input(
         &self,
         session: &str,
         seq: u64,
         data: Vec<u8>,
     ) -> Result<(), String> {
-        self.send_reliable_input_with_id(0, session, seq, data)
+        let session = session.to_owned();
+        self.send_reliable(0, seq, ClientRequest::Input { session, seq, data })
     }
 
-    pub fn send_reliable_input_with_id(
-        &self,
-        req_id: u64,
-        session: &str,
-        seq: u64,
-        data: Vec<u8>,
-    ) -> Result<(), String> {
-        let req = ClientRequest::Input {
-            session: session.to_owned(),
-            seq,
-            data: data.clone(),
+    /// `request` is an `Input` or an `Answer` with the number `seq`.
+    fn send_reliable(&self, req_id: u64, seq: u64, request: ClientRequest) -> Result<(), String> {
+        let request = match request {
+            ClientRequest::Answer { session, seq, data } if self.server_minor < ANSWER_MINOR => {
+                ClientRequest::Input { session, seq, data }
+            }
+            request => request,
         };
-        if self.udp.is_some() {
+        if self.udp.is_some()
+            && let ClientRequest::Input { session, .. } | ClientRequest::Answer { session, .. } =
+                &request
+        {
             let mut rel = self.reliability.lock();
             rel.unacked_inputs
-                .entry(session.to_owned())
+                .entry(session.clone())
                 .or_default()
                 .push_back(UnackedInput {
+                    request: request.clone(),
                     seq,
-                    data,
                     last_sent: Instant::now(),
                 });
         }
-        self.send_with_id(req_id, &req)
+        self.send_with_id(req_id, &request)
     }
 
     /// Periodic maintenance for UDP: retransmit unacked inputs, request gap-fill if an
@@ -362,21 +366,21 @@ impl RemoteFront {
             return;
         };
         let now = Instant::now();
-        let to_retransmit: Vec<(String, u64, Vec<u8>)> = {
+        let to_retransmit: Vec<ClientRequest> = {
             let mut rel = self.reliability.lock();
             let mut out = Vec::new();
-            for (session, q) in &mut rel.unacked_inputs {
+            for q in rel.unacked_inputs.values_mut() {
                 for item in q.iter_mut() {
                     if now.saturating_duration_since(item.last_sent) >= RETRANSMIT_INTERVAL {
                         item.last_sent = now;
-                        out.push((session.clone(), item.seq, item.data.clone()));
+                        out.push(item.request.clone());
                     }
                 }
             }
             out
         };
-        for (session, seq, data) in to_retransmit {
-            let _ = self.send(&ClientRequest::Input { session, seq, data });
+        for request in to_retransmit {
+            let _ = self.send(&request);
         }
 
         let mut last = self.last_keepalive.lock();
@@ -488,6 +492,7 @@ fn retryable(req: &ClientRequest) -> bool {
             | ClientRequest::History { .. }
             | ClientRequest::ProcessInfo { .. }
             | ClientRequest::Input { seq: 1.., .. }
+            | ClientRequest::Answer { seq: 1.., .. }
             | ClientRequest::Resize { seq: 1.., .. }
     )
 }
@@ -497,6 +502,7 @@ fn channel_for_request(req: &ClientRequest) -> u32 {
         ClientRequest::Attach { session, .. }
         | ClientRequest::Detach { session }
         | ClientRequest::Input { session, .. }
+        | ClientRequest::Answer { session, .. }
         | ClientRequest::Resize { session, .. }
         | ClientRequest::Ack { session, .. }
         | ClientRequest::Report { session, .. }
@@ -874,15 +880,8 @@ pub fn run_bridge_stdio(host: &str, allow_udp: bool, verbose: bool) -> Result<()
                     break;
                 }
             }
-            ClientRequest::Input {
-                ref session,
-                seq,
-                ref data,
-            } => {
-                if remote
-                    .send_reliable_input_with_id(frame.req_id, session, seq, data.clone())
-                    .is_err()
-                {
+            ClientRequest::Input { seq, .. } | ClientRequest::Answer { seq, .. } => {
+                if remote.send_reliable(frame.req_id, seq, req).is_err() {
                     break;
                 }
             }
