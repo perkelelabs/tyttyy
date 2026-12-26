@@ -32,7 +32,8 @@ Maximum frame payload is `64 MiB`.
 | `1.3` | Streams to a TCP port of the machine (client tags 20 to 23, replies 20 and 110 to 112), `Ping` and `Pong` over a network socket. The holder protocol did not change |
 | `1.4` | `Answer` (holder tag 15, client tag 18): only the terminal of the active client answers the program |
 | `1.5` | `AgentLog` and `ReadLog` (client tags 28 and 29, reply 22): the log that a coding agent writes of its conversation. The holder protocol did not change |
-| `1.6` | `Control` (client tag 30, reply 23): one line for the control socket of the program in a session. The holder protocol did not change |
+| `1.6` | Kept for client tag 30, which is not finished |
+| `1.7` | `Control` (client tag 31, reply 23): one line for the control socket of the program in a session. The holder protocol did not change |
 
 A holder says the version of the program that started it. A front must work with each older holder
 of the same major version, because an update leaves the running holders as they are.
@@ -110,7 +111,7 @@ Requests (client -> front):
 | 24 | `Pong` | (empty) |
 | 28 | `AgentLog` | `session: str, hint: str, file: str, size: u64, status: str, wait_ms: u32` |
 | 29 | `ReadLog` | `stream: u32, window: u32, session: str, file: str, from: u64, len: u64` |
-| 30 | `Control` | `session: str, text: str` |
+| 31 | `Control` | `session: str, text: str` |
 
 The tags 16, 17 and 25 to 27, and the replies 10, 21 and 104, were in builds that were never released. Do not
 use them again.

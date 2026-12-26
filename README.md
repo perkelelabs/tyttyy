@@ -59,11 +59,11 @@ SSH stdio fallback).
 
 - **Release version** (`vX.Y.Z`, git tags): tracks releases of the `tyttyy` binary.
 - **Wire protocol version** (`major.minor`): negotiated on every `Hello` handshake and
-  printed by `tyttyy --version` (for example, `tyttyy 0.1.0 (protocol 1.6)`).
+  printed by `tyttyy --version` (for example, `tyttyy 0.1.0 (protocol 1.7)`).
 
 Clients and servers with the same `major` protocol version stay wire-compatible. New
 features raise `minor` (`1.0` base, `1.1` live `adopt`/`handoff`, `1.2` `ProcessInfo`,
-`1.3` streams and `listen`, `1.4` one answer to a program with several clients, `1.5` the log of an agent, `1.6` a line for its program),
+`1.3` streams and `listen`, `1.4` one answer to a program with several clients, `1.5` the log of an agent, `1.7` a line for its program),
 and clients check `minor` to enable optional capabilities. Breaking wire changes raise
 `major`.
 

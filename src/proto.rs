@@ -24,7 +24,7 @@ use crate::agent_log::{AgentLog, Certainty};
 use crate::osc::{BlockedKind, ProgramState, ProgramStatusReport};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 6;
+pub const PROTOCOL_MINOR: u16 = 7;
 /// The first minor version whose clients answer a ping.
 pub const PING_MINOR: u64 = 3;
 /// The first minor version with `Answer`, of fronts and of holders.
@@ -1482,7 +1482,7 @@ impl ClientRequest {
             Self::Control { session, text } => {
                 e.str(session);
                 e.str(text);
-                30
+                31
             }
             Self::ReadLog {
                 stream,
@@ -1605,7 +1605,7 @@ impl ClientRequest {
                 status: d.str()?,
                 wait_ms: d.u32()?,
             },
-            30 => Self::Control {
+            31 => Self::Control {
                 session: d.str()?,
                 text: d.str()?,
             },
