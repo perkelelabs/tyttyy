@@ -215,6 +215,15 @@ impl Finder {
     }
 }
 
+/// The control socket that the program in the foreground names, such as one that runs an agent in a
+/// container. Only the user of this process can be asked, because the environment of others cannot
+/// be read.
+pub fn control(leader: u32) -> Option<PathBuf> {
+    let process = process::agent(leader)?;
+    let path = PathBuf::from(process.variables.get("TYTTYY_CONTROL")?);
+    path.is_absolute().then_some(path)
+}
+
 /// Claude Code writes what it does now to `sessions/<pid>.json`.
 fn claude(process: &Process) -> AgentLog {
     let unknown = AgentLog::new("claude", Certainty::Unknown);
@@ -384,7 +393,7 @@ mod process {
         })?;
         let ticks = stat(pid)?.2;
         let variables = texts(format!("/proc/{pid}/environ")).into_iter();
-        let wanted = ["HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
+        let wanted = ["HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "TYTTYY_CONTROL"];
         let variables = variables
             .filter_map(|text| {
                 text.split_once('=')

@@ -1252,3 +1252,53 @@ fn a_client_reads_and_follows_the_log_of_the_agent_in_a_session() {
     assert!(matches!(client.call(request),
         ClientReply::AgentLog(log) if log.certainty == Certainty::NoAgent));
 }
+
+#[test]
+fn a_line_goes_to_the_program_that_names_its_control_socket() {
+    use std::io::{BufRead, BufReader, Write};
+    let dir = Dir::new();
+    let program = dir.0.join("claude");
+    let script = dir.0.join("script");
+    std::fs::write(&script, FALSE_CLAUDE).unwrap();
+    copy(&script, &program);
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let socket = dir.0.join("control");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let answers = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        reader.read_line(&mut line).unwrap();
+        stream.write_all(b"{\"is\":1}\nmore\n").unwrap();
+        line
+    });
+    let front = serve(Path::new(NEW), &dir.0);
+    let client = &front.1;
+    let control = |session: &str| {
+        client.call(ClientRequest::Control {
+            session: session.to_owned(),
+            text: "{\"do\":\n\"state\"}".into(),
+        })
+    };
+    let session = client.spawn(&format!(
+        "export HOME='{}' TYTTYY_CONTROL='{}'; '{}'; sleep 100",
+        dir.0.display(),
+        socket.display(),
+        program.display()
+    ));
+    let answer = (0..200).find_map(|_| match control(&session) {
+        ClientReply::Control(text) if text.is_empty() => {
+            thread::sleep(Duration::from_millis(50));
+            None
+        }
+        other => Some(other),
+    });
+    assert!(matches!(answer, Some(ClientReply::Control(text)) if text == "{\"is\":1}"));
+    assert_eq!(answers.join().unwrap(), "{\"do\": \"state\"}\n");
+    assert!(
+        matches!(control(&session), ClientReply::Failed(_)),
+        "nobody listens any more"
+    );
+    let other = client.spawn("sleep 100");
+    assert!(matches!(control(&other), ClientReply::Control(text) if text.is_empty()));
+}

@@ -5,7 +5,7 @@
 //! multiplexes client requests, byte streams, resync snapshots, and session events.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use crate::agent_log::{AgentLog, Certainty, Finder};
+use crate::agent_log::{self, AgentLog, Certainty, Finder};
 use crate::crypto;
 use crate::devices::{Device, Devices};
 use crate::holder;
@@ -1086,6 +1086,22 @@ fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequ
                 shared.send_client(req_id, reply);
             });
         }
+        ClientRequest::Control { session, text } => {
+            if shared.log_waits.fetch_add(1, Ordering::Relaxed) >= MAX_LOG_WAITS {
+                shared.log_waits.fetch_sub(1, Ordering::Relaxed);
+                shared.send_client(req_id, ClientReply::Failed("too many requests".into()));
+                return;
+            }
+            let shared = shared.clone();
+            thread::spawn(move || {
+                let reply = match control(&shared, &session, &text) {
+                    Ok(text) => ClientReply::Control(text),
+                    Err(msg) => ClientReply::Failed(msg),
+                };
+                shared.log_waits.fetch_sub(1, Ordering::Relaxed);
+                shared.send_client(req_id, reply);
+            });
+        }
         // Only over a transport without streams.
         ClientRequest::OpenPort { .. } | ClientRequest::ReadLog { .. } => {
             shared.send_client(req_id, ClientReply::Failed(UNKNOWN_REQUEST.into()));
@@ -1097,11 +1113,37 @@ fn handle_client_request(shared: &Arc<FrontShared>, req_id: u64, req: ClientRequ
     }
 }
 
-const MAX_LOG_WAITS: u64 = 64;
+const MAX_LOG_WAITS: u64 = 128;
 const MAX_LOG_WAIT: Duration = Duration::from_secs(20);
 /// How often the size of a log is read, and how often the agent is asked which log it has.
 const LOG_LOOK: Duration = Duration::from_millis(100);
 const LOG_FIND: Duration = Duration::from_millis(1500);
+
+/// Longer than a program waits for its news.
+const CONTROL_WAIT: Duration = Duration::from_secs(25);
+const MAX_CONTROL: u64 = 256 << 10;
+
+fn control(shared: &Arc<FrontShared>, session: &str, text: &str) -> Result<String, String> {
+    let link = shared.get_or_connect(session)?;
+    let info = link.call(HolderRequest::ProcessInfo);
+    let HolderReply::ProcessInfo { foreground_pid, .. } = info.map_err(|err| err.to_string())?
+    else {
+        return Err("unexpected process info reply".into());
+    };
+    let Some(path) = agent_log::control(foreground_pid) else {
+        return Ok(String::new());
+    };
+    let ask = || {
+        let mut stream = UnixStream::connect(&path)?;
+        stream.set_read_timeout(Some(CONTROL_WAIT))?;
+        stream.set_write_timeout(Some(CONTROL_WAIT))?;
+        stream.write_all(format!("{}\n", text.replace('\n', " ")).as_bytes())?;
+        let mut answer = String::new();
+        BufReader::new(stream.take(MAX_CONTROL)).read_line(&mut answer)?;
+        io::Result::Ok(answer.trim_end().to_owned())
+    };
+    ask().map_err(|err| format!("the program does not answer: {err}"))
+}
 
 /// The log of the agent in a session, when it is not `known` any more or after `wait`.
 fn wait_log(

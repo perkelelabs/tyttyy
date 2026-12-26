@@ -24,7 +24,7 @@ use crate::agent_log::{AgentLog, Certainty};
 use crate::osc::{BlockedKind, ProgramState, ProgramStatusReport};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 5;
+pub const PROTOCOL_MINOR: u16 = 6;
 /// The first minor version whose clients answer a ping.
 pub const PING_MINOR: u64 = 3;
 /// The first minor version with `Answer`, of fronts and of holders.
@@ -1332,6 +1332,12 @@ pub enum ClientRequest {
         status: String,
         wait_ms: u32,
     },
+    /// One line for the control socket of the program in the foreground of the session, which it
+    /// names in `TYTTYY_CONTROL`. The reply comes when the program answers.
+    Control {
+        session: String,
+        text: String,
+    },
     /// A stream with up to `len` bytes of that log from the byte `from`.
     ReadLog {
         stream: u32,
@@ -1473,6 +1479,11 @@ impl ClientRequest {
                 e.u32(*wait_ms);
                 28
             }
+            Self::Control { session, text } => {
+                e.str(session);
+                e.str(text);
+                30
+            }
             Self::ReadLog {
                 stream,
                 window,
@@ -1594,6 +1605,10 @@ impl ClientRequest {
                 status: d.str()?,
                 wait_ms: d.u32()?,
             },
+            30 => Self::Control {
+                session: d.str()?,
+                text: d.str()?,
+            },
             29 => Self::ReadLog {
                 stream: d.u32()?,
                 window: d.u32()?,
@@ -1689,6 +1704,8 @@ pub enum ClientReply {
     },
     /// Without the path: the client does not need it.
     AgentLog(AgentLog),
+    /// The answer of the program: one line. Empty without a control socket.
+    Control(String),
     StreamData {
         stream: u32,
         data: Vec<u8>,
@@ -1829,6 +1846,10 @@ impl ClientReply {
                 e.str(&log.status);
                 22
             }
+            Self::Control(text) => {
+                e.str(text);
+                23
+            }
             Self::Opened { window } => {
                 e.u32(*window);
                 20
@@ -1923,6 +1944,7 @@ impl ClientReply {
             },
             103 => Self::Event(d.event()?),
             20 => Self::Opened { window: d.u32()? },
+            23 => Self::Control(d.str()?),
             22 => Self::AgentLog(AgentLog {
                 certainty: Certainty::from_u8(d.u8()?),
                 agent: d.str()?,
@@ -2036,6 +2058,10 @@ mod tests {
                 status: "busy".into(),
                 wait_ms: 9,
             },
+            ClientRequest::Control {
+                session: "a".into(),
+                text: "{}".into(),
+            },
             ClientRequest::ReadLog {
                 stream,
                 window,
@@ -2073,6 +2099,7 @@ mod tests {
                 stream,
                 data: b"x".to_vec(),
             },
+            ClientReply::Control("{}".into()),
             ClientReply::StreamCredit { stream, bytes: 9 },
             ClientReply::StreamEnd { stream, error },
             ClientReply::Ping,
