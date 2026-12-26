@@ -179,7 +179,7 @@ fn ask_program(program: &std::path::Path, args: &[&str], deadline: Instant) -> i
 
 // Use a socket pair so the same size limit and absolute deadline apply to the
 // app and LocalAPI, even if a descendant inherits stdout. Never buffer stderr.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn ask_app(program: &str, args: &[&str], deadline: Instant) -> io::Result<Json> {
     use std::os::fd::OwnedFd;
     use std::process::{Command, Stdio};
