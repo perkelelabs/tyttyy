@@ -14,7 +14,8 @@ use tyttyy::holder;
 use tyttyy::osc::{ProgramState, ProgramStatusReport};
 use tyttyy::proto::{
     ClientReply, ClientRequest, EVENT_ALL, HolderReply, HolderRequest, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, PtySize, Role, SessionEvent, SessionLifecycle, read_frame, write_frame,
+    PROTOCOL_MINOR, PtySize, Role, SessionEvent, SessionLifecycle, SessionSummary, read_frame,
+    write_frame,
 };
 use tyttyy::udp::{
     self, DIR_CLIENT_TO_SERVER, DIR_SERVER_TO_CLIENT, DatagramKind, Reassembler, ReplayWindow,
@@ -2237,4 +2238,62 @@ fn front_ends_when_its_client_goes_away_in_the_middle_of_a_session() {
         thread::sleep(Duration::from_millis(20));
     }
     assert!(run(&["list"]).contains("running"), "the session stays");
+}
+
+/// The holder starts threads for each connection, and one thread frees what another allocated.
+/// An allocator that keeps such memory for the thread that freed it grows without a limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn connections_do_not_leak_memory() {
+    let dir = TestDir::new("leak");
+    let srv = ServeProc::start(&dir.path, &[]);
+    let script = "seq 500; echo FILLED; exec sleep 600";
+    let spawned = srv.client.call(ClientRequest::Spawn {
+        name: None,
+        command: vec!["/bin/sh".into(), "-c".into(), script.into()],
+        cwd: None,
+        env: vec![],
+        size: PtySize::default(),
+        tags: vec![],
+    });
+    let Ok(ClientReply::Spawned(SessionSummary { id, .. })) = spawned else {
+        panic!("unexpected reply: {spawned:?}");
+    };
+    wait_for_history(&srv.client, &id, "FILLED", Duration::from_secs(5));
+    let sock = tyttyy::paths::socket_path(&dir.path, &id);
+    let holder = holder_pid(&dir.path);
+    let resident = || -> usize {
+        let status = std::fs::read_to_string(format!("/proc/{holder}/status")).unwrap();
+        let line = status.lines().find(|l| l.starts_with("RssAnon:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    let connect = |times| {
+        for _ in 0..times {
+            holder::query_holder_info(&sock).unwrap();
+            front::call_holder(&sock, HolderRequest::History { vt: true }).unwrap();
+        }
+        // The threads of the last connections end.
+        thread::sleep(Duration::from_millis(200));
+    };
+    connect(200);
+    let before = resident();
+    connect(800);
+    let after = resident();
+    assert!(after < before + 1024, "{before} kB grew to {after} kB");
+}
+
+/// The process that holds the only session of `state_dir`.
+#[cfg(target_os = "linux")]
+fn holder_pid(state_dir: &Path) -> u32 {
+    let dir = state_dir.to_str().unwrap();
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .find(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmd| {
+                let mut args = cmd.split(|&b| b == 0);
+                args.any(|a| a == b"__holder") && args.any(|a| a == dir.as_bytes())
+            })
+        })
+        .unwrap()
 }

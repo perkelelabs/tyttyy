@@ -21,3 +21,10 @@ pub mod streams;
 pub mod tailscale;
 pub mod udp;
 pub mod vt;
+
+// The static build gets `malloc` from Zig: since 0.16 that is `SmpAllocator` instead of the one of
+// musl. It keeps freed memory for the thread that freed it and never returns any to the system, so
+// a holder, which starts threads for each connection, grew by several kB with each of them.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;

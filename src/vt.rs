@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use libghostty_vt::Terminal;
+use libghostty_vt::alloc::Allocator;
 use libghostty_vt::fmt::{Format, Formatter, FormatterOptions};
 use libghostty_vt::screen::Screen;
 
@@ -48,7 +49,9 @@ impl HolderVt {
     pub fn new(size: PtySize) -> Result<Self, String> {
         let cols = size.cols.max(1);
         let rows = size.rows.max(1);
-        let mut term = Terminal::new(cols, rows).map_err(|e| format!("vt init: {e}"))?;
+        // Not `malloc` of libc, the default of the engine: see the allocator in `lib.rs`.
+        let mut term = Terminal::new_with_alloc(&Allocator::GLOBAL, cols, rows)
+            .map_err(|e| format!("vt init: {e}"))?;
         let effects = Rc::new(RefCell::new(Effects::default()));
 
         {
@@ -209,7 +212,7 @@ impl HolderVt {
             .with_charsets(true);
 
         if let Ok(mut fmt) = Formatter::new(&self.term, opts)
-            && let Ok(bytes) = fmt.format_alloc(None)
+            && let Ok(bytes) = fmt.format_alloc(Some(&Allocator::GLOBAL))
         {
             out.extend_from_slice(&bytes);
         }
@@ -239,7 +242,7 @@ impl HolderVt {
             .with_unwrap(true)
             .with_trim(true);
         Formatter::new(&self.term, opts)
-            .and_then(|mut fmt| fmt.format_alloc(None))
+            .and_then(|mut fmt| fmt.format_alloc(Some(&Allocator::GLOBAL)))
             .map(|b| b.to_vec())
             .unwrap_or_default()
     }
@@ -251,7 +254,7 @@ impl HolderVt {
             .with_unwrap(false)
             .with_trim(false);
         Formatter::new(&self.term, opts)
-            .and_then(|mut fmt| fmt.format_alloc(None))
+            .and_then(|mut fmt| fmt.format_alloc(Some(&Allocator::GLOBAL)))
             .map(|b| b.to_vec())
             .unwrap_or_default()
     }
