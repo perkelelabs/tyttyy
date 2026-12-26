@@ -145,7 +145,11 @@ mod windows {
             env: &[(String, String)],
             size: PtySize,
         ) -> io::Result<(Self, Receiver<Event>)> {
-            let spawned = conpty::spawn(command, cwd.map(Path::new), env, size.rows, size.cols)?;
+            // Without a folder a session starts at home, not where `tyttyy` was started
+            // from: that is System32 for a task at logon.
+            let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+            let cwd = cwd.map(Path::new).or(home.as_deref());
+            let spawned = conpty::spawn(command, cwd, env, size.rows, size.cols)?;
             // A full channel makes conhost wait, as a full PTY buffer makes a program wait.
             let (events, receiver) = sync_channel(64);
             let sender = events.clone();
