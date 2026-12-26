@@ -1,6 +1,6 @@
 //! `tyttyy listen` with a Tailscale that is not one, the streams of the client protocol, and
 //! the program next to an older version of itself.
-
+#![cfg(unix)]
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::ffi::OsStr;

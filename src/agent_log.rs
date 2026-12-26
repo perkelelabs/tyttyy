@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -98,8 +99,7 @@ impl AgentLog {
 
     /// The file, when it is still the same one.
     pub fn open(&self) -> io::Result<File> {
-        let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-        let file = (OpenOptions::new().read(true).custom_flags(flags)).open(&self.path)?;
+        let file = open_no_follow(&self.path)?;
         let info = file.metadata()?;
         if !info.is_file() || identity(&info) != self.file {
             return Err(io::Error::other("the log is another file now"));
@@ -108,8 +108,34 @@ impl AgentLog {
     }
 }
 
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> io::Result<File> {
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    OpenOptions::new().read(true).custom_flags(flags).open(path)
+}
+
+/// Opens a link as the link itself, so that the check for a file refuses it.
+#[cfg(windows)]
+fn open_no_follow(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(unix)]
 fn identity(info: &Metadata) -> String {
     format!("{:x}-{:x}", info.dev(), info.ino())
+}
+
+/// `std` gives no stable file id: the time of creation tells a replaced file apart.
+#[cfg(windows)]
+fn identity(info: &Metadata) -> String {
+    use std::os::windows::fs::MetadataExt;
+    format!("{:x}", info.creation_time())
 }
 
 /// Conversations have a UUID. Nothing else becomes a part of a path.
@@ -418,7 +444,7 @@ mod process {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 mod process {
     use super::*;
     use std::process::{Command, Stdio};
@@ -490,7 +516,21 @@ mod process {
     }
 }
 
-#[cfg(test)]
+/// Not ported: no agent is found on Windows yet.
+#[cfg(windows)]
+mod process {
+    use super::*;
+
+    pub fn agent(_leader: u32) -> Option<Process> {
+        None
+    }
+
+    pub fn open_files(_pid: u32) -> Vec<PathBuf> {
+        Vec::new()
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::time::Duration;

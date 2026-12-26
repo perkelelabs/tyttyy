@@ -1,24 +1,37 @@
 //! `tyttyy`: persistent headless terminal session daemon (holder + front).
 
 pub mod agent_log;
+#[cfg(unix)]
 pub mod cli;
+#[cfg(windows)]
+pub mod conpty;
+#[cfg(unix)]
 pub mod crypto;
+#[cfg(unix)]
 pub mod devices;
+#[cfg(unix)]
 pub mod front;
+#[cfg(unix)]
 pub mod holder;
 pub mod json;
+#[cfg(unix)]
 pub mod listen;
 pub mod osc;
 pub mod outbox;
 pub mod paths;
 pub mod proto;
+#[cfg(unix)]
 pub mod pty;
+#[cfg(unix)]
 pub mod remote_cli;
 pub mod ring;
 pub mod scope;
 pub mod state;
+#[cfg(unix)]
 pub mod streams;
+#[cfg(unix)]
 pub mod tailscale;
+#[cfg(unix)]
 pub mod udp;
 pub mod vt;
 

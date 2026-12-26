@@ -1,0 +1,324 @@
+//! A program in a Windows pseudo console (ConPTY).
+//!
+//! The base is the backend of pytty (`crates/pytty-pty/src/conpty.rs`), cut to what a holder
+//! needs. Batch files are refused: cmd.exe would read their arguments as commands.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString, c_void};
+use std::fs::File;
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Console::{
+    COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
+};
+use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Threading::{
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+};
+
+/// The pseudo console. Closing it ends the programs in it and then the output.
+pub struct Console(HPCON);
+
+// SAFETY: an HPCON is an opaque handle that each thread may use.
+unsafe impl Send for Console {}
+// SAFETY: as above.
+unsafe impl Sync for Console {}
+
+impl Console {
+    pub fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
+        // SAFETY: the handle is open as long as `self` lives.
+        check_hresult(unsafe { ResizePseudoConsole(self.0, coord(rows, cols)) })
+    }
+}
+
+impl Drop for Console {
+    /// Waits for conhost on older Windows, which needs somebody to read the output
+    /// meanwhile: never drop this on the thread that reads.
+    fn drop(&mut self) {
+        // SAFETY: the handle is closed exactly once.
+        unsafe { ClosePseudoConsole(self.0) };
+    }
+}
+
+/// The program that the console started.
+pub struct Process {
+    handle: OwnedHandle,
+    pub pid: u32,
+}
+
+impl Process {
+    /// Waits for the end of the program and gives its exit code.
+    pub fn wait(&self) -> io::Result<u32> {
+        let handle = self.handle.as_raw_handle();
+        let mut code = 0;
+        // SAFETY: the handle is open.
+        unsafe {
+            if WaitForSingleObject(handle, INFINITE) != WAIT_OBJECT_0
+                || GetExitCodeProcess(handle, &mut code) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(code)
+    }
+
+    /// Ends this process. Programs that it started end when the console closes.
+    pub fn kill(&self) -> io::Result<()> {
+        // SAFETY: the handle is open.
+        if unsafe { TerminateProcess(self.handle.as_raw_handle(), 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+pub struct Spawned {
+    pub console: Console,
+    pub process: Process,
+    pub input: File,
+    pub output: File,
+}
+
+/// Starts `command` (the shell of the user when it is empty) in a new pseudo console.
+/// `env` changes the environment of this process for the program.
+pub fn spawn(
+    command: &[String],
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+    rows: u16,
+    cols: u16,
+) -> io::Result<Spawned> {
+    let mut line = match command.first() {
+        Some(program) => {
+            refuse_batch(program)?;
+            command_line(command.iter().map(OsStr::new))?
+        }
+        None => command_line([default_shell().as_os_str()].into_iter())?,
+    };
+    let environment = environment_block(env);
+    let cwd: Option<Vec<u16>> = cwd.map(|dir| dir.as_os_str().encode_wide().chain([0]).collect());
+
+    let (input_read, input_write) = pipe()?;
+    let (output_read, output_write) = pipe()?;
+    let mut hpcon: HPCON = 0;
+    // SAFETY: valid pipe handles and out pointer.
+    check_hresult(unsafe {
+        CreatePseudoConsole(
+            coord(rows, cols),
+            input_read.as_raw_handle(),
+            output_write.as_raw_handle(),
+            0,
+            &mut hpcon,
+        )
+    })?;
+    let console = Console(hpcon);
+    // The console holds its own duplicates of these ends.
+    drop((input_read, output_write));
+
+    let process = start(&mut line, &environment, cwd.as_deref(), hpcon)?;
+    Ok(Spawned {
+        console,
+        process,
+        input: File::from(input_write),
+        output: File::from(output_read),
+    })
+}
+
+fn start(
+    line: &mut [u16],
+    environment: &[u16],
+    cwd: Option<&[u16]>,
+    hpcon: HPCON,
+) -> io::Result<Process> {
+    let mut size = 0;
+    // SAFETY: a size query, which fails by design and reports the size.
+    unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size) };
+    // usize elements, for the alignment of the list.
+    let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
+    let attributes = buffer.as_mut_ptr().cast();
+    // SAFETY: the buffer has the size and outlives the list.
+    if unsafe { InitializeProcThreadAttributeList(attributes, 1, 0, &mut size) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let result = (|| {
+        // SAFETY: this attribute takes the HPCON value itself.
+        if unsafe {
+            UpdateProcThreadAttribute(
+                attributes,
+                0,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                hpcon as *const c_void,
+                size_of::<HPCON>(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a struct of numbers and pointers, for which zero is valid.
+        let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        // No std handles, so the program cannot get ours in place of those of the console.
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.lpAttributeList = attributes;
+        // SAFETY: as above.
+        let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the buffers end with NUL and live for the call.
+        if unsafe {
+            CreateProcessW(
+                ptr::null(),
+                line.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                environment.as_ptr().cast(),
+                cwd.map_or(ptr::null(), <[u16]>::as_ptr),
+                &startup.StartupInfo,
+                &mut info,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both handles are new and ours.
+        unsafe {
+            drop(OwnedHandle::from_raw_handle(info.hThread));
+            Ok(Process {
+                handle: OwnedHandle::from_raw_handle(info.hProcess),
+                pid: info.dwProcessId,
+            })
+        }
+    })();
+    // SAFETY: initialized above.
+    unsafe { DeleteProcThreadAttributeList(attributes) };
+    result
+}
+
+fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let (mut read, mut write): (HANDLE, HANDLE) = (ptr::null_mut(), ptr::null_mut());
+    // SAFETY: valid out pointers; the returned values own the handles.
+    unsafe {
+        if CreatePipe(&mut read, &mut write, ptr::null(), 0) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((
+            OwnedHandle::from_raw_handle(read),
+            OwnedHandle::from_raw_handle(write),
+        ))
+    }
+}
+
+fn check_hresult(result: i32) -> io::Result<()> {
+    if result < 0 {
+        return Err(io::Error::other(format!("ConPTY: HRESULT {result:#010x}")));
+    }
+    Ok(())
+}
+
+fn coord(rows: u16, cols: u16) -> COORD {
+    let clamp = |v: u16| i16::try_from(v.max(1)).unwrap_or(i16::MAX);
+    COORD {
+        X: clamp(cols),
+        Y: clamp(rows),
+    }
+}
+
+/// `pwsh` from `PATH`, else Windows PowerShell, else `cmd.exe`.
+pub fn default_shell() -> OsString {
+    let pwsh = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("pwsh.exe"))
+            // An app execution alias is a link that `is_file` cannot open.
+            .find(|file| file.symlink_metadata().is_ok_and(|m| !m.is_dir()))
+    });
+    let powershell = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+        .filter(|file| file.is_file());
+    pwsh.or(powershell)
+        .map_or_else(|| "cmd.exe".into(), PathBuf::into_os_string)
+}
+
+/// Windows drops dots and spaces at the end of a name, so `x.bat.` is a batch file too.
+fn refuse_batch(program: &str) -> io::Result<()> {
+    let name = program.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    if name.ends_with(".bat") || name.ends_with(".cmd") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a batch file cannot start a session: start cmd.exe or PowerShell",
+        ));
+    }
+    Ok(())
+}
+
+/// The quoting rules of the MSVC runtime, as `std` has them.
+fn command_line<'a>(args: impl Iterator<Item = &'a OsStr>) -> io::Result<Vec<u16>> {
+    let (quote, backslash) = (u16::from(b'"'), u16::from(b'\\'));
+    let mut line = Vec::new();
+    for (index, arg) in args.enumerate() {
+        let units: Vec<u16> = arg.encode_wide().collect();
+        if units.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an argument has a NUL character",
+            ));
+        }
+        if index > 0 {
+            line.push(u16::from(b' '));
+        }
+        let plain = !units.is_empty()
+            && !units
+                .iter()
+                .any(|&c| c == u16::from(b' ') || c == u16::from(b'\t') || c == quote);
+        if plain {
+            line.extend(units);
+            continue;
+        }
+        line.push(quote);
+        let mut backslashes = 0;
+        for c in units {
+            if c == backslash {
+                backslashes += 1;
+            } else {
+                if c == quote {
+                    line.extend(std::iter::repeat_n(backslash, backslashes + 1));
+                }
+                backslashes = 0;
+            }
+            line.push(c);
+        }
+        line.extend(std::iter::repeat_n(backslash, backslashes));
+        line.push(quote);
+    }
+    line.push(0);
+    Ok(line)
+}
+
+/// The environment of this process with `changes`, in the form of `CreateProcessW`: sorted,
+/// with names that ignore case, and two NULs at the end.
+fn environment_block(changes: &[(String, String)]) -> Vec<u16> {
+    let mut vars: BTreeMap<String, (OsString, OsString)> = std::env::vars_os()
+        .map(|(key, value)| (key.to_string_lossy().to_uppercase(), (key, value)))
+        .collect();
+    for (key, value) in changes {
+        vars.insert(key.to_uppercase(), (key.into(), value.into()));
+    }
+    let mut block = Vec::new();
+    for (key, value) in vars.values() {
+        block.extend(key.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}

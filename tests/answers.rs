@@ -1,6 +1,6 @@
 //! Several terminals on one session, whose program asks them something: one answer. Also with
 //! the holder, the front or the client of an older version, from `TYTTYY_OLD_BINARY`.
-
+#![cfg(unix)]
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::cell::RefCell;
