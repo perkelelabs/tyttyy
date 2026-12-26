@@ -25,7 +25,26 @@ pub fn random_key() -> io::Result<[u8; 32]> {
         }
         Ok(key)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+        };
+        // SAFETY: the buffer has the length that is given.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                key.as_mut_ptr(),
+                key.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status < 0 {
+            return Err(io::Error::other(format!("no random key: {status:#010x}")));
+        }
+        Ok(key)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         use std::io::Read;
         let mut f = std::fs::File::open("/dev/urandom")?;

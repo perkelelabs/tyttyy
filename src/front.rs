@@ -7,8 +7,8 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, UdpSocket};
+#[cfg(unix)]
 use std::os::fd::AsFd;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -29,6 +29,7 @@ use crate::proto::{
     PROTOCOL_MAJOR, PROTOCOL_MINOR, SessionEvent, SessionSummary, UNKNOWN_REQUEST, read_frame,
     write_frame,
 };
+use crate::sock::UnixStream;
 use crate::streams::Streams;
 use crate::udp::{
     self, DIR_CLIENT_TO_SERVER, DIR_SERVER_TO_CLIENT, DatagramKind, Reassembler, ReplayWindow,
@@ -72,12 +73,16 @@ pub fn resolve_session_socket(state_dir: &Path, query: &str) -> Result<(String, 
 /// Run the client protocol server on stdin/stdout (`tyttyy serve`). With `socket` they are one
 /// network connection, whose other end can go away without a word.
 pub fn run_serve(state_dir: PathBuf, socket: bool) -> io::Result<()> {
+    #[cfg(windows)]
+    if socket {
+        return Err(io::Error::other("--socket is not possible on Windows yet"));
+    }
+    #[cfg(unix)]
     if socket {
         let tcp = TcpStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-        serve_stream(state_dir, tcp.try_clone()?, tcp.try_clone()?, Some(tcp))
-    } else {
-        serve_stream(state_dir, io::stdin().lock(), io::stdout(), None)
+        return serve_stream(state_dir, tcp.try_clone()?, tcp.try_clone()?, Some(tcp));
     }
+    serve_stream(state_dir, io::stdin().lock(), io::stdout(), None)
 }
 
 /// How often an open connection looks at the list of devices.
@@ -1389,7 +1394,7 @@ impl FrontClient {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

@@ -5,11 +5,8 @@ pub mod agent_log;
 pub mod cli;
 #[cfg(windows)]
 pub mod conpty;
-#[cfg(unix)]
 pub mod crypto;
-#[cfg(unix)]
 pub mod devices;
-#[cfg(unix)]
 pub mod front;
 pub mod holder;
 pub mod json;
@@ -27,12 +24,10 @@ pub mod ring;
 pub mod scope;
 pub mod sock;
 pub mod state;
-#[cfg(unix)]
 pub mod streams;
 #[cfg(unix)]
 pub mod tailscale;
 pub mod terminal;
-#[cfg(unix)]
 pub mod udp;
 pub mod vt;
 
