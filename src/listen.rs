@@ -82,6 +82,14 @@ pub fn run_from_args(args: Vec<String>) -> Result<(), String> {
 
 /// Serves until the process ends.
 pub fn run(config: Config) -> io::Result<()> {
+    // A connection through `tailscale serve`, which any program of the user can set up, must
+    // not end in administrator rights. The tests run over SSH, which has them.
+    #[cfg(windows)]
+    if !cfg!(debug_assertions) && crate::elevated::is_elevated() {
+        return Err(io::Error::other(
+            "listen does not run with administrator rights: start it as an ordinary process",
+        ));
+    }
     TRUST_HOST.store(config.trust_host, Ordering::Relaxed);
     let guard = if config.check_identity {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {

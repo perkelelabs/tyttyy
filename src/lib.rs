@@ -7,6 +7,8 @@ pub mod cli;
 pub mod conpty;
 pub mod crypto;
 pub mod devices;
+#[cfg(windows)]
+pub mod elevated;
 pub mod front;
 pub mod holder;
 pub mod json;

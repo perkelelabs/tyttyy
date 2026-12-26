@@ -20,6 +20,14 @@ static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// 2. `$XDG_STATE_HOME/tyttyy`
 /// 3. `$HOME/.local/state/tyttyy`
 pub fn state_dir() -> io::Result<PathBuf> {
+    // With administrator rights nothing of the environment counts, which the user can change:
+    // the tests, which may run over SSH, are the exception.
+    #[cfg(windows)]
+    if crate::elevated::is_elevated()
+        && !(cfg!(debug_assertions) && env::var_os("TYTTYY_STATE_DIR").is_some())
+    {
+        return crate::elevated::state_dir();
+    }
     if let Some(dir) = env::var_os("TYTTYY_STATE_DIR").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(dir));
     }

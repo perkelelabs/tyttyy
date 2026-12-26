@@ -245,6 +245,9 @@ fn coord(rows: u16, cols: u16) -> COORD {
 
 /// `pwsh` from `PATH`, else Windows PowerShell, else `cmd.exe`.
 pub fn default_shell() -> OsString {
+    if crate::elevated::is_elevated() {
+        return system_shell();
+    }
     let pwsh = std::env::var_os("PATH").and_then(|path| {
         std::env::split_paths(&path)
             .map(|dir| dir.join("pwsh.exe"))
@@ -256,6 +259,22 @@ pub fn default_shell() -> OsString {
         .filter(|file| file.is_file());
     pwsh.or(powershell)
         .map_or_else(|| "cmd.exe".into(), PathBuf::into_os_string)
+}
+
+/// The shell for administrator rights, from places that only administrators can write to:
+/// not from `PATH`.
+fn system_shell() -> OsString {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_System};
+    let under = |id, name: &str| {
+        let file = crate::elevated::known_folder(id).ok()?.join(name);
+        file.is_file().then_some(file)
+    };
+    under(&FOLDERID_ProgramFiles, r"PowerShell\7\pwsh.exe")
+        .or_else(|| under(&FOLDERID_System, r"WindowsPowerShell\v1.0\powershell.exe"))
+        .map_or_else(
+            || r"C:\Windows\System32\cmd.exe".into(),
+            PathBuf::into_os_string,
+        )
 }
 
 /// Windows drops dots and spaces at the end of a name, so `x.bat.` is a batch file too.

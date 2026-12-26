@@ -43,6 +43,18 @@ Register-ScheduledTask -TaskName tyttyy-listen -Action $action `
 Start-ScheduledTask -TaskName tyttyy-listen
 ```
 
+## Administrator rights
+
+A `tyttyy` with administrator rights, such as `ssh <host> tyttyy serve` of an administrator,
+has sessions of its own, in `%ProgramData%\tyttyy-elevated-<SID>`. Only administrators get
+in there, so no ordinary program can reach those sessions and get the rights without UAC.
+The devices of `listen` do not see them, and `listen` itself refuses to run with the rights.
+
+So to use them from another machine, connect over SSH: the keys of administrators are in
+`%ProgramData%\ssh\administrators_authorized_keys`, which is set up once at the machine.
+The program that SSH starts must be one that ordinary programs cannot replace, such as
+`C:\Program Files\tyttyy\tyttyy.exe`.
+
 ## Differences from Linux and macOS
 
 - A session starts `pwsh`, `powershell` or `cmd`, in the home folder.
