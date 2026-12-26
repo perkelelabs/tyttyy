@@ -11,7 +11,6 @@ pub mod crypto;
 pub mod devices;
 #[cfg(unix)]
 pub mod front;
-#[cfg(unix)]
 pub mod holder;
 pub mod json;
 #[cfg(unix)]
@@ -26,11 +25,13 @@ pub mod pty;
 pub mod remote_cli;
 pub mod ring;
 pub mod scope;
+pub mod sock;
 pub mod state;
 #[cfg(unix)]
 pub mod streams;
 #[cfg(unix)]
 pub mod tailscale;
+pub mod terminal;
 #[cfg(unix)]
 pub mod udp;
 pub mod vt;

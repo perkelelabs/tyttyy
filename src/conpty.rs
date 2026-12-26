@@ -12,7 +12,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
 };
@@ -55,6 +55,16 @@ pub struct Process {
 }
 
 impl Process {
+    /// The exit code, when the program has ended.
+    pub fn try_wait(&self) -> io::Result<Option<u32>> {
+        // SAFETY: the handle is open.
+        match unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => self.wait().map(Some),
+            WAIT_TIMEOUT => Ok(None),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
     /// Waits for the end of the program and gives its exit code.
     pub fn wait(&self) -> io::Result<u32> {
         let handle = self.handle.as_raw_handle();
