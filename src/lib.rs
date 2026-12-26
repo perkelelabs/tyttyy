@@ -10,7 +10,6 @@ pub mod devices;
 pub mod front;
 pub mod holder;
 pub mod json;
-#[cfg(unix)]
 pub mod listen;
 pub mod osc;
 pub mod outbox;
@@ -25,7 +24,6 @@ pub mod scope;
 pub mod sock;
 pub mod state;
 pub mod streams;
-#[cfg(unix)]
 pub mod tailscale;
 pub mod terminal;
 pub mod udp;

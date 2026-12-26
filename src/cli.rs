@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use rustix::termios::{self, LocalModes, OptionalActions, Termios};
 
-use crate::devices::{Device, Devices};
 use crate::front;
 use crate::holder;
 use crate::listen;
@@ -241,57 +240,14 @@ fn cmd_serve(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<
     if let Some(h) = host {
         return crate::remote_cli::run_bridge_stdio(h, opts.allow_udp, opts.verbose);
     }
-    let dir = paths::state_dir().map_err(|e| e.to_string())?;
-    // `tyttyy listen` gives the connection as stdin and stdout, and says whose it is.
-    let (mut socket, mut peer) = (false, None);
-    let (mut listed, mut file) = (Vec::new(), None);
-    let mut args = args.into_iter();
-    while let Some(flag) = args.next() {
-        let mut value = || args.next().ok_or(format!("missing value for {flag}"));
-        match flag.as_str() {
-            "--socket" => socket = true,
-            "--peer-name" => peer.get_or_insert_with(Device::default).name = value()?,
-            "--peer-id" => peer.get_or_insert_with(Device::default).id = value()?,
-            "--device" => listed.push(value()?),
-            "--devices" => file = Some(value()?.into()),
-            _ => {}
-        }
-    }
-    if let Some(device) = peer {
-        let devices = Devices::new(listed, file, paths::devices_file());
-        front::watch_device(devices, device).map_err(|e| e.to_string())?;
-    }
-    front::run_serve(dir, socket).map_err(|e| e.to_string())
+    front::serve_from_args(args)
 }
 
 fn cmd_listen(host: Option<&str>, args: Vec<String>) -> Result<(), String> {
     if host.is_some() {
         return Err("listen works only on this machine".into());
     }
-    let mut config = listen::Config {
-        port: listen::DEFAULT_PORT,
-        check_identity: true,
-        owner: None,
-        devices: Vec::new(),
-        devices_file: None,
-        tailscaled: None,
-        trust_host: false,
-    };
-    let mut args = args.into_iter();
-    while let Some(flag) = args.next() {
-        let mut value = || args.next().ok_or(format!("missing value for {flag}"));
-        match flag.as_str() {
-            "--port" => config.port = value()?.parse().map_err(|_| "invalid --port")?,
-            "--owner" => config.owner = Some(value()?),
-            "--device" => config.devices.push(value()?),
-            "--devices" => config.devices_file = Some(value()?.into()),
-            "--no-identity-check" => config.check_identity = false,
-            "--trust-host" => config.trust_host = true,
-            "--tailscaled" => config.tailscaled = Some(value()?.into()),
-            other => return Err(format!("unknown flag '{other}'")),
-        }
-    }
-    listen::run(config).map_err(|e| e.to_string())
+    listen::run_from_args(args)
 }
 
 fn cmd_spawn(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(), String> {

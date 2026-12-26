@@ -12,20 +12,19 @@ fn main() -> ExitCode {
     }
 }
 
-/// The front and its commands are not ported yet.
+/// The commands of the command line, such as `list` and `attach`, are not ported yet.
 #[cfg(windows)]
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.split_first() {
         Some((verb, rest)) if verb == "__holder" => tyttyy::holder::run_from_args(rest.to_vec()),
-        Some((verb, [])) if verb == "serve" => tyttyy::paths::state_dir()
-            .and_then(|dir| tyttyy::front::run_serve(dir, false))
-            .map_err(|err| err.to_string()),
+        Some((verb, rest)) if verb == "serve" => tyttyy::front::serve_from_args(rest.to_vec()),
+        Some((verb, rest)) if verb == "listen" => tyttyy::listen::run_from_args(rest.to_vec()),
         Some((verb, [])) if verb == "--version" => {
             println!("tyttyy {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        _ => Err("only `serve` runs on Windows yet".to_owned()),
+        _ => Err("only `serve` and `listen` run on Windows yet".to_owned()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

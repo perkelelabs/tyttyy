@@ -85,6 +85,47 @@ pub fn run_serve(state_dir: PathBuf, socket: bool) -> io::Result<()> {
     serve_stream(state_dir, io::stdin().lock(), io::stdout(), None)
 }
 
+/// `tyttyy serve` of this machine, with the flags that `tyttyy listen` gives: how the
+/// connection comes in and whose it is.
+pub fn serve_from_args(args: Vec<String>) -> Result<(), String> {
+    let dir = paths::state_dir().map_err(|e| e.to_string())?;
+    let (mut socket, mut relayed, mut peer) = (false, false, None);
+    let (mut listed, mut file) = (Vec::new(), None);
+    let mut args = args.into_iter();
+    while let Some(flag) = args.next() {
+        let mut value = || args.next().ok_or(format!("missing value for {flag}"));
+        match flag.as_str() {
+            "--socket" => socket = true,
+            "--relayed" => relayed = true,
+            "--peer-name" => peer.get_or_insert_with(Device::default).name = value()?,
+            "--peer-id" => peer.get_or_insert_with(Device::default).id = value()?,
+            "--device" => listed.push(value()?),
+            "--devices" => file = Some(value()?.into()),
+            _ => {}
+        }
+    }
+    if let Some(device) = peer {
+        let devices = Devices::new(listed, file, paths::devices_file());
+        watch_device(devices, device).map_err(|e| e.to_string())?;
+    }
+    if relayed {
+        run_relayed(dir)
+    } else {
+        run_serve(dir, socket)
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// `serve` for a network connection that another process passes on through stdin and stdout.
+/// It asks the client for a sign of life and ends the process when none comes.
+fn run_relayed(state_dir: PathBuf) -> io::Result<()> {
+    let silent: Silent = Box::new(|| std::process::exit(0));
+    serve_connection(state_dir, io::stdin(), io::stdout(), None, Some(silent))
+}
+
+/// Ends a connection whose other end says nothing any more.
+type Silent = Box<dyn FnOnce() + Send>;
+
 /// How often an open connection looks at the list of devices.
 const DEVICE_CHECK: Duration = Duration::from_secs(5);
 
@@ -145,7 +186,7 @@ fn ping_interval() -> Duration {
 
 /// TCP keepalive behind `tailscale serve` only checks the local proxy. Ask the client itself.
 /// Clients before 1.3 cannot answer.
-fn watch_peer(shared: Arc<FrontShared>, socket: Arc<TcpStream>, every: Duration) {
+fn watch_peer(shared: Arc<FrontShared>, silent: Silent, every: Duration) {
     let started = Instant::now();
     let mut asked = started;
     while !shared.stop.load(Ordering::Relaxed) {
@@ -161,7 +202,7 @@ fn watch_peer(shared: Arc<FrontShared>, socket: Arc<TcpStream>, every: Duration)
         };
         if idle >= every.saturating_mul(3) {
             // Both the reader and the writer can be blocked on a silent peer.
-            let _ = socket.shutdown(Shutdown::Both);
+            silent();
             return;
         }
         if minor.is_some() && asked.elapsed() >= every {
@@ -528,11 +569,27 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
     writer: W,
     socket: Option<TcpStream>,
 ) -> io::Result<()> {
+    let socket = socket.map(Arc::new);
+    let silent = socket.clone().map(|socket| -> Silent {
+        Box::new(move || {
+            let _ = socket.shutdown(Shutdown::Both);
+        })
+    });
+    serve_connection(state_dir, reader, writer, socket, silent)
+}
+
+/// `silent` is there for a network connection.
+fn serve_connection<R: Read, W: Write + Send + 'static>(
+    state_dir: PathBuf,
+    reader: R,
+    writer: W,
+    socket: Option<Arc<TcpStream>>,
+    silent: Option<Silent>,
+) -> io::Result<()> {
     let _ = paths::ensure_state_dirs(&state_dir);
     let out = Arc::new(Outbox::default());
     let written = out.clone();
     let every = ping_interval();
-    let socket = socket.map(Arc::new);
     if let Some(tcp) = &socket {
         // Even a peer that writes (or a legacy client) can stop reading.
         tcp.set_write_timeout(Some(every.saturating_mul(3)))?;
@@ -574,10 +631,10 @@ pub fn serve_stream<R: Read, W: Write + Send + 'static>(
     let watcher_shared = shared.clone();
     let watcher_handle = thread::spawn(move || watch_sessions_dir(watcher_shared));
 
-    let network = socket.is_some();
-    if let Some(socket) = socket {
+    let network = silent.is_some();
+    if let Some(silent) = silent {
         let shared = shared.clone();
-        thread::spawn(move || watch_peer(shared, socket, every));
+        thread::spawn(move || watch_peer(shared, silent, every));
     }
 
     let mut r = BufReader::new(Heard(reader, shared.peer.clone()));
