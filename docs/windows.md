@@ -29,11 +29,10 @@ A connection gets in only from the process of the Tailscale service.
 To start it at logon, without a window and not elevated:
 
 ```powershell
-$exe = "$env:USERPROFILE\.local\bin\tyttyy.exe"
-$log = "$env:LOCALAPPDATA\tyttyy\listen.log"
-New-Item -ItemType Directory -Force (Split-Path $log) | Out-Null
-$action = New-ScheduledTaskAction -Execute conhost.exe `
-  -Argument "--headless cmd.exe /c `"`"$exe`" listen 2>>`"$log`"`""
+New-Item -ItemType Directory -Force $env:LOCALAPPDATA\tyttyy | Out-Null
+# Relative paths: conhost drops quotes, which a user name with a space would need.
+$action = New-ScheduledTaskAction -Execute conhost.exe -WorkingDirectory $env:USERPROFILE `
+  -Argument '--headless cmd.exe /c .local\bin\tyttyy.exe listen 2>>AppData\Local\tyttyy\listen.log'
 $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 Register-ScheduledTask -TaskName tyttyy-listen -Action $action `
   -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $who) `
@@ -42,6 +41,8 @@ Register-ScheduledTask -TaskName tyttyy-listen -Action $action `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries)
 Start-ScheduledTask -TaskName tyttyy-listen
 ```
+
+After a restart of the machine it runs once the user has logged on.
 
 ## Administrator rights
 
