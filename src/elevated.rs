@@ -5,13 +5,13 @@
 use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
     SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
@@ -19,7 +19,10 @@ use windows_sys::Win32::Security::{
     OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
     TOKEN_USER, TokenIntegrityLevel, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, READ_CONTROL,
+};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_HIGH_RID;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -145,7 +148,7 @@ pub fn state_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn ensure_protected(dir: &std::path::Path) -> io::Result<()> {
+fn ensure_protected(dir: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
     let mut descriptor = null_mut();
@@ -176,7 +179,7 @@ fn ensure_protected(dir: &std::path::Path) -> io::Result<()> {
         return Err(error);
     }
     // Any user can make a directory in ProgramData, so one that is there may be a trap.
-    let found = protection(&path)?;
+    let found = protection(dir)?;
     let trusted = found.starts_with("O:BAD:P")
         && found.split('(').skip(1).all(|entry| {
             [";;OW)", ";;BA)", ";;SY)"]
@@ -193,14 +196,29 @@ fn ensure_protected(dir: &std::path::Path) -> io::Result<()> {
     }
 }
 
-/// The owner and the access list of a file, in SDDL.
-fn protection(path: &[u16]) -> io::Result<String> {
+/// The owner and the access list of a directory, in SDDL. A link is refused: its target can be
+/// protected while the user who made it turns it elsewhere later. The check and the reading
+/// use one handle, so nothing can be swapped between them.
+fn protection(dir: &Path) -> io::Result<String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)?;
+    let metadata = handle.metadata()?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} is a link or not a directory: remove it",
+            dir.display()
+        )));
+    }
     let parts = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut descriptor = null_mut();
-    // SAFETY: the path ends with NUL, and `descriptor` receives memory for LocalFree.
+    // SAFETY: the handle is open, and `descriptor` receives memory for LocalFree.
     let error = unsafe {
-        GetNamedSecurityInfoW(
-            path.as_ptr(),
+        GetSecurityInfo(
+            handle.as_raw_handle(),
             SE_FILE_OBJECT,
             parts,
             null_mut(),
@@ -236,4 +254,62 @@ fn protection(path: &[u16]) -> io::Result<String> {
         LocalFree(descriptor);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder for one test, removed on drop.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("tyttyy-{name}-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            // Removes a junction itself, not what it points to.
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    #[test]
+    fn a_link_to_a_directory_is_refused() {
+        let folder = Folder::new("link");
+        let (target, link) = (folder.0.join("target"), folder.0.join("link"));
+        std::fs::create_dir(&target).unwrap();
+        junction(&link, &target);
+        protection(&target).unwrap();
+        let error = protection(&link).unwrap_err().to_string();
+        assert!(error.contains("is a link"), "{error}");
+    }
+
+    /// Only administrators can make a directory that administrators own.
+    #[test]
+    fn a_link_to_a_protected_directory_is_refused() {
+        if !is_elevated() {
+            return;
+        }
+        let folder = Folder::new("protected");
+        let (target, link) = (folder.0.join("target"), folder.0.join("link"));
+        ensure_protected(&target).unwrap();
+        ensure_protected(&target).unwrap();
+        junction(&link, &target);
+        let error = ensure_protected(&link).unwrap_err().to_string();
+        assert!(error.contains("is a link"), "{error}");
+    }
 }
