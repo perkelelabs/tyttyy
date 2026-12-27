@@ -27,6 +27,8 @@ pub struct Devices {
     /// The entries of the command line.
     fixed: Vec<String>,
     file: Option<PathBuf>,
+    /// Only the id of a device counts, not its name.
+    ids_only: bool,
 }
 
 impl Devices {
@@ -34,7 +36,15 @@ impl Devices {
         Self {
             file: named.or(usual),
             fixed,
+            ids_only: false,
         }
+    }
+
+    /// Only an id lets a device in: its user can give it any name, also one that another
+    /// device has in the list.
+    pub fn only_ids(mut self) -> Self {
+        self.ids_only = true;
+        self
     }
 
     fn entries(&self) -> io::Result<Vec<String>> {
@@ -72,7 +82,11 @@ impl Devices {
     }
 
     pub fn check(&self, device: &Device) -> io::Result<()> {
-        if self.entries()?.iter().any(|entry| matches(entry, device)) {
+        let listed = |entry: &String| match self.ids_only {
+            true => *entry == device.id,
+            false => matches(entry, device),
+        };
+        if self.entries()?.iter().any(listed) {
             Ok(())
         } else {
             Err(io::Error::other("it is not in the list of devices"))
@@ -95,6 +109,9 @@ impl Devices {
         if let Some(file) = &self.file {
             all.push("--devices".into());
             all.push(file.into());
+        }
+        if self.ids_only {
+            all.push("--ids-only".into());
         }
         all
     }
@@ -156,6 +173,18 @@ mod tests {
             login: None,
             user_id: 0,
         }
+    }
+
+    #[test]
+    fn a_list_of_ids_takes_no_name() {
+        let device = device("abc123.tail1.ts.net.", "nXyz9CNTRL");
+        let empty = std::env::temp_dir().join(format!("tyttyy-ids-{}", std::process::id()));
+        std::fs::write(&empty, "").unwrap();
+        let list = |entry: &str| Devices::new(vec![entry.into()], Some(empty.clone()), None);
+        assert!(list("abc123").check(&device).is_ok());
+        assert!(list("abc123").only_ids().check(&device).is_err());
+        assert!(list("nXyz9CNTRL").only_ids().check(&device).is_ok());
+        let _ = std::fs::remove_file(&empty);
     }
 
     #[test]

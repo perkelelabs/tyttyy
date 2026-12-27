@@ -108,6 +108,17 @@ impl Tailscale {
         owner(&status)
     }
 
+    /// The addresses of this device in the tailnet.
+    #[cfg(windows)]
+    pub fn own_addresses(&self, deadline: Instant) -> io::Result<Vec<std::net::IpAddr>> {
+        let status = self.ask(
+            "status?peers=false",
+            &["status", "--json", "--peers=false"],
+            deadline,
+        )?;
+        addresses(&status)
+    }
+
     pub fn who_is(&self, address: SocketAddr, deadline: Instant) -> io::Result<Device> {
         let query = address.to_string().replace('[', "%5B").replace(']', "%5D");
         let whois = self.ask(
@@ -322,6 +333,15 @@ fn owner(status: &Json) -> io::Result<Option<(u64, String)>> {
         .and_then(|users| users.get(&id.to_string()))
         .ok_or_else(invalid)?;
     Ok(Some((id, login(user, id)?)))
+}
+
+#[cfg(windows)]
+fn addresses(status: &Json) -> io::Result<Vec<std::net::IpAddr>> {
+    let Some(Json::List(list)) = status.get("Self").and_then(|own| own.get("TailscaleIPs")) else {
+        return Err(invalid());
+    };
+    let all: Option<Vec<_>> = list.iter().map(|ip| ip.text()?.parse().ok()).collect();
+    all.filter(|all| !all.is_empty()).ok_or_else(invalid)
 }
 
 fn device(whois: &Json, address: SocketAddr) -> io::Result<Device> {

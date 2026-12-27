@@ -111,7 +111,17 @@ pub fn spawn(
             refuse_batch(program)?;
             command_line(command.iter().map(OsStr::new))?
         }
-        None => command_line([default_shell().as_os_str()].into_iter())?,
+        None => {
+            let shell = default_shell();
+            let mut line = vec![shell.as_os_str()];
+            // With administrator rights no profile: ordinary programs of the user can
+            // write it.
+            let powershell = !shell.to_string_lossy().ends_with("cmd.exe");
+            if powershell && crate::elevated::is_elevated() {
+                line.push(OsStr::new("-NoProfile"));
+            }
+            command_line(line.into_iter())?
+        }
     };
     let environment = environment_block(env);
     let cwd: Option<Vec<u16>> = cwd.map(|dir| dir.as_os_str().encode_wide().chain([0]).collect());

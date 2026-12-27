@@ -19,6 +19,9 @@ use crate::paths;
 use crate::tailscale::Tailscale;
 
 pub const DEFAULT_PORT: u16 = 9092;
+/// The port of `listen --admin`.
+#[cfg(windows)]
+pub const ADMIN_PORT: u16 = 9093;
 /// How long a connection can take to say where it comes from.
 const HEADER_WAIT: Duration = Duration::from_secs(5);
 /// The header of `tailscale serve` has 28 or 52 bytes.
@@ -63,6 +66,10 @@ pub fn run_from_args(args: Vec<String>) -> Result<(), String> {
         tailscaled: None,
         trust_host: false,
     };
+    #[cfg(windows)]
+    if args.first().is_some_and(|flag| flag == "--admin") {
+        return admin::run_from_args(&args[1..]);
+    }
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("missing value for {flag}"));
@@ -334,6 +341,8 @@ fn check_sender(stream: &TcpStream, _: Instant) -> io::Result<u64> {
 }
 
 #[cfg(windows)]
+mod admin;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(target_os = "macos")]
@@ -556,9 +565,22 @@ fn serve(stream: TcpStream, options: Vec<OsString>) -> io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(60)))?;
     let mut input = stream.try_clone()?;
     let mut output = stream;
-    let mut child = Command::new(paths::own_exe()?)
-        .args(["serve", "--relayed"])
-        .args(options)
+    let mut command = Command::new(paths::own_exe()?);
+    command.args(["serve", "--relayed"]).args(options);
+    // The user can set these for every program, also for one with administrator rights,
+    // and they make .NET or PowerShell load code.
+    if crate::elevated::is_elevated() {
+        for (key, _) in std::env::vars_os() {
+            let name = key.to_string_lossy().to_ascii_uppercase();
+            if ["COR_", "CORECLR_", "DOTNET_", "PSMODULEPATH"]
+                .iter()
+                .any(|start| name.starts_with(start))
+            {
+                command.env_remove(key);
+            }
+        }
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)

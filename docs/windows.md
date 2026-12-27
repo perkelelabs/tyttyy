@@ -55,6 +55,29 @@ So to use them from another machine, connect over SSH: the keys of administrator
 The program that SSH starts must be one that ordinary programs cannot replace, such as
 `C:\Program Files\tyttyy\tyttyy.exe`.
 
+## Administrator sessions for devices without SSH
+
+`tyttyy listen --admin` serves sessions with administrator rights at port 9093, for a
+device such as a phone. It is installed once at the machine, from a PowerShell that was
+started as administrator, with the Tailscale id of each device that gets these rights:
+
+```powershell
+contrib\windows\install-admin.ps1 -Device nAbc123CNTRL -Exe target\release\tyttyy.exe
+```
+
+In `pytty` such a machine is a host of its own, for example `esperanza-admin` with
+`transport = ["tcp", "<machine>:9093"]`.
+
+The listener does not use `tailscale serve`, which an ordinary program can set up: it
+takes the address of a device from the connection. The list is
+`C:\Program Files\tyttyy\admin-devices` and holds ids only. The script sets the Tailscale
+policy `LoginURL`, so that no program can move Tailscale to another control server.
+`install-admin.ps1 -Remove` takes all of it away, the policy only if the script set it.
+
+UAC is not a security boundary of Windows: a program of the user may still find ways to
+those rights, for example through settings that an administrator's tools read. Install
+this only when the devices need it.
+
 ## Differences from Linux and macOS
 
 - A session starts `pwsh`, `powershell` or `cmd`, in the home folder.

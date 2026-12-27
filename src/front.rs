@@ -90,6 +90,7 @@ pub fn run_serve(state_dir: PathBuf, socket: bool) -> io::Result<()> {
 pub fn serve_from_args(args: Vec<String>) -> Result<(), String> {
     let dir = paths::state_dir().map_err(|e| e.to_string())?;
     let (mut socket, mut relayed, mut peer) = (false, false, None);
+    let mut ids_only = false;
     let (mut listed, mut file) = (Vec::new(), None);
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
@@ -97,6 +98,7 @@ pub fn serve_from_args(args: Vec<String>) -> Result<(), String> {
         match flag.as_str() {
             "--socket" => socket = true,
             "--relayed" => relayed = true,
+            "--ids-only" => ids_only = true,
             "--peer-name" => peer.get_or_insert_with(Device::default).name = value()?,
             "--peer-id" => peer.get_or_insert_with(Device::default).id = value()?,
             "--device" => listed.push(value()?),
@@ -105,7 +107,10 @@ pub fn serve_from_args(args: Vec<String>) -> Result<(), String> {
         }
     }
     if let Some(device) = peer {
-        let devices = Devices::new(listed, file, paths::devices_file());
+        let mut devices = Devices::new(listed, file, paths::devices_file());
+        if ids_only {
+            devices = devices.only_ids();
+        }
         watch_device(devices, device).map_err(|e| e.to_string())?;
     }
     if relayed {
