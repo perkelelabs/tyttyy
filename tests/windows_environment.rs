@@ -29,6 +29,11 @@ fn the_environment_of_the_user_is_dropped() {
 #[test]
 #[ignore = "started by the test above"]
 fn cleaned() {
+    // Set here and not by the test above: a program may not start with a wrong SystemRoot.
+    for key in ["SystemRoot", "SystemDrive"] {
+        // SAFETY: always sound on Windows.
+        unsafe { std::env::set_var(key, r"C:\evil") };
+    }
     tyttyy::elevated::clean_environment().unwrap();
     for (key, value) in std::env::vars_os() {
         println!("{key:?}={value:?}");

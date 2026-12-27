@@ -25,6 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_HIGH_RID;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::{
@@ -139,6 +140,17 @@ fn user_sid() -> io::Result<String> {
     Ok(sid.to_string_lossy().into_owned())
 }
 
+/// The folder of Windows, which the environment has no say in.
+fn windows_folder() -> io::Result<PathBuf> {
+    let mut path = [0u16; 261];
+    // SAFETY: the buffer has the length that is given.
+    let len = unsafe { GetSystemWindowsDirectoryW(path.as_mut_ptr(), path.len() as u32) };
+    match path.get(..len as usize) {
+        Some(path) if !path.is_empty() => Ok(OsString::from_wide(path).into()),
+        _ => Err(io::Error::other("Windows does not say where it is")),
+    }
+}
+
 /// The variables of the machine, which only administrators can change, without those of the user.
 fn machine_environment() -> io::Result<Vec<(OsString, OsString)>> {
     let mut block = null_mut();
@@ -200,6 +212,15 @@ fn user_name() -> io::Result<(OsString, OsString)> {
 /// administrator rights, and some make programs load code. So nothing is kept: the variables
 /// are those of the machine and what the system says about the user.
 pub fn clean_environment() -> io::Result<()> {
+    // Windows takes these two from this process and builds others of the machine from them,
+    // such as `Path` and `ComSpec`: they must be right before it is asked.
+    let windows = windows_folder()?;
+    if let Some(std::path::Component::Prefix(drive)) = windows.components().next() {
+        // SAFETY: always sound on Windows.
+        unsafe { std::env::set_var("SystemDrive", drive.as_os_str()) };
+    }
+    // SAFETY: as above.
+    unsafe { std::env::set_var("SystemRoot", &windows) };
     let machine = machine_environment()?;
     for (key, _) in std::env::vars_os() {
         // The tests, which may run over SSH, set variables of `tyttyy`.
