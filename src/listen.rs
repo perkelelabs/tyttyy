@@ -91,6 +91,10 @@ pub fn run(config: Config) -> io::Result<()> {
         ));
     }
     TRUST_HOST.store(config.trust_host, Ordering::Relaxed);
+    // A session lives longer than the listener. It must not keep the log of the listener
+    // open: the next listener could not open it then.
+    #[cfg(windows)]
+    keep_std_handles();
     let guard = if config.check_identity {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(io::Error::other(
@@ -168,6 +172,21 @@ pub fn run(config: Config) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// No program that starts from here gets the standard handles by accident.
+#[cfg(windows)]
+fn keep_std_handles() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    for handle in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: a handle of this process; a missing one only makes the call fail.
+        unsafe { SetHandleInformation(handle.cast(), HANDLE_FLAG_INHERIT, 0) };
+    }
 }
 
 /// The owner is the user of this device. `tailscaled` can start later than this program.

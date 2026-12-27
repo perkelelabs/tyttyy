@@ -46,7 +46,7 @@ Start-ScheduledTask -TaskName tyttyy-listen
 ## Administrator rights
 
 A `tyttyy` with administrator rights, such as `ssh <host> tyttyy serve` of an administrator,
-has sessions of its own, in `%ProgramData%\tyttyy-elevated-<SID>`. Only administrators get
+has sessions of its own, in `%ProgramData%\tyttyy-<hash of the user>`. Only administrators get
 in there, so no ordinary program can reach those sessions and get the rights without UAC.
 The devices of `listen` do not see them, and `listen` itself refuses to run with the rights.
 

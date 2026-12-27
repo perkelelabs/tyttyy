@@ -15,11 +15,13 @@ use windows_sys::Win32::Security::Authorization::{
     SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    DACL_SECURITY_INFORMATION, GetTokenInformation, OWNER_SECURITY_INFORMATION,
-    SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+    DACL_SECURITY_INFORMATION, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+    OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TOKEN_USER, TokenIntegrityLevel, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_HIGH_RID;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
 use windows_sys::core::{GUID, PWSTR};
@@ -64,13 +66,19 @@ impl Drop for Token {
     }
 }
 
-/// Has this process administrator rights? An error counts as yes: that is the careful side.
+/// Has this process administrator rights: the integrity level High or above, which UAC gives.
+/// An error counts as yes: that is the careful side.
 pub fn is_elevated() -> bool {
     let check = || -> io::Result<bool> {
-        let buffer = Token::open()?.information(TokenElevation)?;
-        // SAFETY: the buffer holds a TOKEN_ELEVATION and is aligned for it.
-        let elevation = unsafe { &*buffer.as_ptr().cast::<TOKEN_ELEVATION>() };
-        Ok(elevation.TokenIsElevated != 0)
+        let buffer = Token::open()?.information(TokenIntegrityLevel)?;
+        // SAFETY: the buffer holds a TOKEN_MANDATORY_LABEL and the SID that it points to.
+        let level = unsafe {
+            let label = &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
+            // The level is the last part of the SID.
+            let count = *GetSidSubAuthorityCount(label.Label.Sid);
+            *GetSidSubAuthority(label.Label.Sid, u32::from(count) - 1)
+        };
+        Ok(level >= SECURITY_MANDATORY_HIGH_RID as u32)
     };
     check().unwrap_or(true)
 }
@@ -126,7 +134,13 @@ fn user_sid() -> io::Result<String> {
 
 /// The state directory of the sessions with administrator rights, made when it is not there.
 pub fn state_dir() -> io::Result<PathBuf> {
-    let dir = known_folder(&FOLDERID_ProgramData)?.join(format!("tyttyy-elevated-{}", user_sid()?));
+    // Short: the path of a socket has at most 108 bytes. One for each user (FNV-1a).
+    let user = user_sid()?
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        });
+    let dir = known_folder(&FOLDERID_ProgramData)?.join(format!("tyttyy-{user:016x}"));
     ensure_protected(&dir)?;
     Ok(dir)
 }
