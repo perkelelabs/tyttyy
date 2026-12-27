@@ -19,6 +19,9 @@ use crate::paths;
 use crate::tailscale::Tailscale;
 
 pub const DEFAULT_PORT: u16 = 9092;
+/// The port of `listen --admin`.
+#[cfg(windows)]
+pub const ADMIN_PORT: u16 = 9093;
 /// How long a connection can take to say where it comes from.
 const HEADER_WAIT: Duration = Duration::from_secs(5);
 /// The header of `tailscale serve` has 28 or 52 bytes.
@@ -63,6 +66,10 @@ pub fn run_from_args(args: Vec<String>) -> Result<(), String> {
         tailscaled: None,
         trust_host: false,
     };
+    #[cfg(windows)]
+    if args.first().is_some_and(|flag| flag == "--admin") {
+        return admin::run_from_args(&args[1..]);
+    }
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("missing value for {flag}"));
@@ -333,6 +340,8 @@ fn check_sender(stream: &TcpStream, _: Instant) -> io::Result<u64> {
     Ok(u64::from(pid))
 }
 
+#[cfg(windows)]
+mod admin;
 #[cfg(windows)]
 mod windows;
 
