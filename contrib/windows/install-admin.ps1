@@ -60,8 +60,10 @@ New-NetFirewallRule -DisplayName $task -Direction Inbound -Action Allow -Protoco
     Out-Null
 
 $log = Join-Path $folder 'listen-admin.log'
-$action = New-ScheduledTaskAction -Execute "$system\conhost.exe" -WorkingDirectory $system `
-    -Argument "--headless $system\cmd.exe /d /c `"`"$program`" listen --admin 2>>`"$log`"`""
+# Relative names: conhost drops the quotes that the space in "Program Files" needs. Only
+# administrators can write to this folder.
+$action = New-ScheduledTaskAction -Execute "$system\conhost.exe" -WorkingDirectory $folder `
+    -Argument "--headless $system\cmd.exe /d /c .\tyttyy.exe listen --admin 2>>listen-admin.log"
 $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 Register-ScheduledTask -TaskName $task -Action $action -Force `
     -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $who) `
@@ -70,4 +72,8 @@ Register-ScheduledTask -TaskName $task -Action $action -Force `
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries) | Out-Null
 Start-ScheduledTask -TaskName $task
 Start-Sleep 3
+if (-not (Test-Path $log)) { throw "The listener did not start: there is no $log" }
 Get-Content $log -Tail 4
+if (-not (Get-NetTCPConnection -LocalPort 9093 -State Listen -ErrorAction SilentlyContinue)) {
+    throw 'Nothing listens at port 9093: see the log above.'
+}
