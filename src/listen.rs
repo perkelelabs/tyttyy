@@ -565,22 +565,9 @@ fn serve(stream: TcpStream, options: Vec<OsString>) -> io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(60)))?;
     let mut input = stream.try_clone()?;
     let mut output = stream;
-    let mut command = Command::new(paths::own_exe()?);
-    command.args(["serve", "--relayed"]).args(options);
-    // The user can set these for every program, also for one with administrator rights,
-    // and they make .NET or PowerShell load code.
-    if crate::elevated::is_elevated() {
-        for (key, _) in std::env::vars_os() {
-            let name = key.to_string_lossy().to_ascii_uppercase();
-            if ["COR_", "CORECLR_", "DOTNET_", "PSMODULEPATH"]
-                .iter()
-                .any(|start| name.starts_with(start))
-            {
-                command.env_remove(key);
-            }
-        }
-    }
-    let mut child = command
+    let mut child = Command::new(paths::own_exe()?)
+        .args(["serve", "--relayed"])
+        .args(options)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)

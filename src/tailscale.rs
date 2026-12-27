@@ -60,9 +60,11 @@ impl Tailscale {
     /// Windows has no socket for others: the program of Tailscale answers.
     #[cfg(windows)]
     fn ask(&self, _path: &str, command: &[&str], deadline: Instant) -> io::Result<Json> {
-        let programs = std::env::var_os("ProgramFiles")
-            .ok_or_else(|| io::Error::other("ProgramFiles is not set"))?;
-        let program = PathBuf::from(programs).join(r"Tailscale\tailscale.exe");
+        use windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles;
+        // Not from the environment: the user can change that, and the listener with
+        // administrator rights would start another program with them.
+        let program =
+            crate::elevated::known_folder(&FOLDERID_ProgramFiles)?.join(r"Tailscale\tailscale.exe");
         ask_program(&program, command, deadline)
     }
 

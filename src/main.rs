@@ -16,6 +16,13 @@ fn main() -> ExitCode {
 #[cfg(windows)]
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Before anything else, and for each verb: `serve` can also come from SSH.
+    if tyttyy::elevated::is_elevated()
+        && let Err(err) = tyttyy::elevated::clean_environment()
+    {
+        eprintln!("tyttyy: cannot clean the environment: {err}");
+        return ExitCode::FAILURE;
+    }
     let result = match args.split_first() {
         Some((verb, rest)) if verb == "__holder" => tyttyy::holder::run_from_args(rest.to_vec()),
         Some((verb, rest)) if verb == "serve" => tyttyy::front::serve_from_args(rest.to_vec()),

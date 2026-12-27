@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
@@ -16,17 +16,21 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
-    OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-    TOKEN_USER, TokenIntegrityLevel, TokenUser,
+    LookupAccountSidW, OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, READ_CONTROL,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_HIGH_RID;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
+    FOLDERID_RoamingAppData, FOLDERID_System, SHGetKnownFolderPath,
+};
 use windows_sys::core::{GUID, PWSTR};
 
 /// Administrators own it. They and SYSTEM get in, and nothing is inherited from above. The
@@ -135,6 +139,108 @@ fn user_sid() -> io::Result<String> {
     Ok(sid.to_string_lossy().into_owned())
 }
 
+/// The variables of the machine, which only administrators can change, without those of the user.
+fn machine_environment() -> io::Result<Vec<(OsString, OsString)>> {
+    let mut block = null_mut();
+    // SAFETY: `block` receives memory for DestroyEnvironmentBlock. No token: only the machine.
+    if unsafe { CreateEnvironmentBlock(&mut block, null_mut(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut variables = Vec::new();
+    let mut next = block.cast::<u16>();
+    // SAFETY: strings that end with NUL each, and an empty one at the end.
+    while unsafe { *next } != 0 {
+        // SAFETY: as above.
+        let text = unsafe { read(next) };
+        let units: Vec<u16> = text.encode_wide().collect();
+        // SAFETY: the next string is after the NUL.
+        next = unsafe { next.add(units.len() + 1) };
+        // A name can begin with `=`.
+        if let Some(at) = units.iter().skip(1).position(|&c| c == u16::from(b'=')) {
+            let (name, value) = (&units[..at + 1], &units[at + 2..]);
+            variables.push((OsString::from_wide(name), OsString::from_wide(value)));
+        }
+    }
+    // SAFETY: from CreateEnvironmentBlock.
+    unsafe { DestroyEnvironmentBlock(block) };
+    Ok(variables)
+}
+
+/// The name of the user and of their domain or machine.
+fn user_name() -> io::Result<(OsString, OsString)> {
+    let buffer = Token::open()?.information(TokenUser)?;
+    // SAFETY: the buffer holds a TOKEN_USER and the SID that it points to.
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    let (mut name, mut domain) = ([0u16; 257], [0u16; 257]);
+    let (mut name_len, mut domain_len) = (name.len() as u32, domain.len() as u32);
+    let mut kind = 0;
+    // SAFETY: the SID is valid and each buffer has the length that is given.
+    let found = unsafe {
+        LookupAccountSidW(
+            std::ptr::null(),
+            user.User.Sid,
+            name.as_mut_ptr(),
+            &mut name_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut kind,
+        )
+    };
+    if found == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        OsString::from_wide(&name[..name_len as usize]),
+        OsString::from_wide(&domain[..domain_len as usize]),
+    ))
+}
+
+/// Gives this process, and so all that it starts, an environment that ordinary programs of the
+/// user have no part in. The user can set any variable for every program, also for one with
+/// administrator rights, and some make programs load code. So nothing is kept: the variables
+/// are those of the machine and what the system says about the user.
+pub fn clean_environment() -> io::Result<()> {
+    let machine = machine_environment()?;
+    for (key, _) in std::env::vars_os() {
+        // The tests, which may run over SSH, set variables of `tyttyy`.
+        let of_test = cfg!(debug_assertions) && key.to_string_lossy().starts_with("TYTTYY_");
+        // Windows keeps the folder of each drive in names such as `=C:`.
+        if !of_test && !key.to_string_lossy().starts_with('=') {
+            // SAFETY: always sound on Windows.
+            unsafe { std::env::remove_var(key) };
+        }
+    }
+    let set = |key: &str, value: OsString| {
+        // SAFETY: always sound on Windows.
+        unsafe { std::env::set_var(key, value) };
+    };
+    for (key, value) in machine {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(key, value) };
+    }
+    let (name, domain) = user_name()?;
+    set("USERNAME", name);
+    set("USERDOMAIN", domain);
+    let profile = known_folder(&FOLDERID_Profile)?;
+    if let Some(std::path::Component::Prefix(drive)) = profile.components().next() {
+        let home = profile.strip_prefix(drive.as_os_str()).unwrap_or(&profile);
+        set("HOMEDRIVE", drive.as_os_str().into());
+        set("HOMEPATH", home.into());
+    }
+    set("USERPROFILE", profile.into());
+    set("APPDATA", known_folder(&FOLDERID_RoamingAppData)?.into());
+    set("LOCALAPPDATA", known_folder(&FOLDERID_LocalAppData)?.into());
+    // Windows PowerShell puts the modules in the documents of the user first when it finds the
+    // value of the machine, or none. It leaves this one as it is: the order is another.
+    let mut modules = known_folder(&FOLDERID_System)?
+        .join(r"WindowsPowerShell\v1.0\Modules")
+        .into_os_string();
+    modules.push(";");
+    modules.push(known_folder(&FOLDERID_ProgramFiles)?.join(r"WindowsPowerShell\Modules"));
+    set("PSModulePath", modules);
+    Ok(())
+}
+
 /// The state directory of the sessions with administrator rights, made when it is not there.
 pub fn state_dir() -> io::Result<PathBuf> {
     // Short: the path of a socket has at most 108 bytes. One for each user (FNV-1a).
@@ -149,7 +255,6 @@ pub fn state_dir() -> io::Result<PathBuf> {
 }
 
 fn ensure_protected(dir: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
     let mut descriptor = null_mut();
     let sddl = wide(SDDL);
