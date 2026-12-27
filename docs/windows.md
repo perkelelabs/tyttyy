@@ -71,6 +71,9 @@ started as administrator, with the Tailscale id of each device that gets these r
 contrib\windows\install-admin.ps1 -Device nAbc123CNTRL -Exe target\release\tyttyy.exe
 ```
 
+The PyTTY app of a phone is a device of its own in the tailnet: use its id, not that of the
+phone. `listen-admin.log` in the folder of the program names the id of each refused device.
+
 In `pytty` such a machine is a host of its own, for example `esperanza-admin` with
 `transport = ["tcp", "<machine>:9093"]`.
 
