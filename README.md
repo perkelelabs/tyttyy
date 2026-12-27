@@ -17,8 +17,8 @@ attach to it later.
   protocol over stdin/stdout (locally or over `ssh <host> tyttyy serve`). Discovers all
   holders in the state directory, spawns new ones, relays byte streams and events, and
   serves clients across holder versions.
-- **Listener** (`tyttyy listen`): brings sessions on Linux and macOS to listed devices of
-  the same Tailscale user. It starts a front for each connection ([setup](docs/listen.md)).
+- **Listener** (`tyttyy listen`): brings sessions on Linux, macOS and Windows to listed devices of
+  the same Tailscale user. It starts a front for each connection ([setup](docs/listen.md), [Windows](docs/windows.md)).
 
 ## State directory
 
@@ -27,6 +27,8 @@ Resolution order:
 1. `TYTTYY_STATE_DIR`
 2. `$XDG_STATE_HOME/tyttyy`
 3. `$HOME/.local/state/tyttyy`
+
+On Windows the state directory is `%LOCALAPPDATA%\tyttyy`.
 
 Holder sockets live under `<state_dir>/sessions/<id>.sock`.
 
@@ -86,6 +88,7 @@ The tests of `tests/listen.rs` that need an older version take its binary from
 - [PLAN.md](PLAN.md): design plan and phases
 - [docs/protocol.md](docs/protocol.md): holder and client wire protocols
 - [docs/listen.md](docs/listen.md): the sessions for the other devices of the tailnet
+- [docs/windows.md](docs/windows.md): hosting sessions on Windows
 - [docs/adr/](docs/adr/): architecture decision records
 
 ## License

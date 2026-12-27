@@ -3,6 +3,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::thread;
@@ -42,9 +43,12 @@ impl Devices {
                 "set --devices /path/to/tyttyy/devices and add one Tailscale device ID per line",
             )
         })?;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        // Not to wait for a pipe or a terminal that has the name of the list.
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        let file = options
             .open(path)
             .map_err(|err| {
                 io::Error::new(err.kind(), format!(
@@ -141,7 +145,7 @@ fn matches(entry: &str, device: &Device) -> bool {
     entry == device.id || entry.eq_ignore_ascii_case(name) || entry.eq_ignore_ascii_case(short)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

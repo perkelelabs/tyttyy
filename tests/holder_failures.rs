@@ -1,4 +1,5 @@
 //! A stalled holder must not block discovery. A failed transfer must leave the PTY usable.
+#![cfg(unix)]
 
 use std::net::Shutdown;
 use std::os::unix::net::UnixListener;

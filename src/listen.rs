@@ -5,6 +5,7 @@
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::Command;
@@ -51,11 +52,51 @@ struct Guard {
     tailscale: Tailscale,
 }
 
+/// `tyttyy listen`: reads its flags and serves.
+pub fn run_from_args(args: Vec<String>) -> Result<(), String> {
+    let mut config = Config {
+        port: DEFAULT_PORT,
+        check_identity: true,
+        owner: None,
+        devices: Vec::new(),
+        devices_file: None,
+        tailscaled: None,
+        trust_host: false,
+    };
+    let mut args = args.into_iter();
+    while let Some(flag) = args.next() {
+        let mut value = || args.next().ok_or(format!("missing value for {flag}"));
+        match flag.as_str() {
+            "--port" => config.port = value()?.parse().map_err(|_| "invalid --port")?,
+            "--owner" => config.owner = Some(value()?),
+            "--device" => config.devices.push(value()?),
+            "--devices" => config.devices_file = Some(value()?.into()),
+            "--no-identity-check" => config.check_identity = false,
+            "--trust-host" => config.trust_host = true,
+            "--tailscaled" => config.tailscaled = Some(value()?.into()),
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+    }
+    run(config).map_err(|e| e.to_string())
+}
+
 /// Serves until the process ends.
 pub fn run(config: Config) -> io::Result<()> {
+    // A connection through `tailscale serve`, which any program of the user can set up, must
+    // not end in administrator rights. The tests run over SSH, which has them.
+    #[cfg(windows)]
+    if !cfg!(debug_assertions) && crate::elevated::is_elevated() {
+        return Err(io::Error::other(
+            "listen does not run with administrator rights: start it as an ordinary process",
+        ));
+    }
     TRUST_HOST.store(config.trust_host, Ordering::Relaxed);
+    // A session lives longer than the listener. It must not keep the log of the listener
+    // open: the next listener could not open it then.
+    #[cfg(windows)]
+    keep_std_handles();
     let guard = if config.check_identity {
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(io::Error::other(
                 "cannot verify the local proxy on this platform",
             ));
@@ -131,6 +172,21 @@ pub fn run(config: Config) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// No program that starts from here gets the standard handles by accident.
+#[cfg(windows)]
+fn keep_std_handles() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    for handle in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: a handle of this process; a missing one only makes the call fail.
+        unsafe { SetHandleInformation(handle.cast(), HANDLE_FLAG_INHERIT, 0) };
+    }
 }
 
 /// The owner is the user of this device. `tailscaled` can start later than this program.
@@ -236,10 +292,12 @@ impl Guard {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn trusted_uid(uid: u32) -> io::Result<()> {
     trusted(uid, TRUST_HOST.load(Ordering::Relaxed))
 }
 
+#[cfg(unix)]
 fn trusted(uid: u32, _host: bool) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -266,10 +324,17 @@ fn trusted(uid: u32, _host: bool) -> io::Result<()> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn check_sender(_: &TcpStream, _: Instant) -> io::Result<u64> {
-    Err(io::ErrorKind::Unsupported.into())
+/// The connection has to come from the Tailscale service, which runs as SYSTEM: any other
+/// program could say in the header that it is any device. Gives its process id.
+#[cfg(windows)]
+fn check_sender(stream: &TcpStream, _: Instant) -> io::Result<u64> {
+    let pid = windows::sender(stream.peer_addr()?, stream.local_addr()?)?;
+    windows::check_is_tailscale(pid)?;
+    Ok(u64::from(pid))
 }
+
+#[cfg(windows)]
+mod windows;
 
 #[cfg(target_os = "macos")]
 fn check_sender(stream: &TcpStream, _: Instant) -> io::Result<u64> {
@@ -463,6 +528,7 @@ fn read_header(from: &mut impl Read) -> io::Result<SocketAddr> {
 /// Runs `tyttyy serve` for the connection until it ends. A process of its own, as for each
 /// client: a failure ends one connection, an update of the program counts for the next one, and
 /// a restart of this listener ends none.
+#[cfg(unix)]
 fn serve(stream: TcpStream, options: Vec<OsString>) -> io::Result<()> {
     stream.set_read_timeout(None)?;
     stream.set_nodelay(true)?;
@@ -476,7 +542,42 @@ fn serve(stream: TcpStream, options: Vec<OsString>) -> io::Result<()> {
     child.wait().map(drop)
 }
 
-#[cfg(test)]
+/// As on Unix a process for each connection, but a socket cannot be its stdin here: the
+/// bytes go through this process.
+#[cfg(windows)]
+fn serve(stream: TcpStream, options: Vec<OsString>) -> io::Result<()> {
+    use std::net::Shutdown;
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    stream.set_read_timeout(None)?;
+    stream.set_nodelay(true)?;
+    stream.set_write_timeout(Some(Duration::from_secs(60)))?;
+    let mut input = stream.try_clone()?;
+    let mut output = stream;
+    let mut child = Command::new(paths::own_exe()?)
+        .args(["serve", "--relayed"])
+        .args(options)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    let (Some(mut to_child), Some(mut from_child)) = (child.stdin.take(), child.stdout.take())
+    else {
+        return Err(io::Error::other("no pipes to serve"));
+    };
+    let up = thread::Builder::new().spawn(move || {
+        let _ = io::copy(&mut input, &mut to_child);
+    })?;
+    let _ = io::copy(&mut from_child, &mut output);
+    // Ends the thread above, which drops the stdin of the child.
+    let _ = output.shutdown(Shutdown::Both);
+    let _ = up.join();
+    child.wait().map(drop)
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

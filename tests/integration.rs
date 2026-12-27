@@ -1,4 +1,5 @@
 //! End-to-end integration tests for `tyttyy` (holder + front + CLI).
+#![cfg(unix)]
 
 use std::io::{BufReader, BufWriter};
 use std::net::UdpSocket;

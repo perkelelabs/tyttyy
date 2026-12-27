@@ -3,7 +3,7 @@
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::fd::{AsFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -12,9 +12,8 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use rustix::termios::{self, LocalModes, OptionalActions, Termios};
 
-use crate::devices::{Device, Devices};
 use crate::front;
-use crate::holder::{self, AdoptConfig, HolderConfig};
+use crate::holder;
 use crate::listen;
 use crate::osc::{BlockedKind, ProgramState, ProgramStatusReport};
 use crate::paths;
@@ -166,7 +165,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
     };
     let host = inv.host.as_deref();
     match inv.cmd.as_str() {
-        "__holder" => cmd_holder(inv.args),
+        "__holder" => holder::run_from_args(inv.args),
         "serve" => cmd_serve(host, opts, inv.args),
         "listen" => cmd_listen(host, inv.args),
         "spawn" => cmd_spawn(host, opts, inv.args),
@@ -237,184 +236,18 @@ Global flags:
     );
 }
 
-fn cmd_holder(args: Vec<String>) -> Result<(), String> {
-    let mut id = None;
-    let mut state_dir = None;
-    let mut ready_fd: Option<RawFd> = None;
-    let mut name = None;
-    let mut cwd = None;
-    let mut size = PtySize::default();
-    let mut tags = Vec::new();
-    let mut env = Vec::new();
-    let mut command = Vec::new();
-    let mut adopt_master_fd: Option<RawFd> = None;
-    let mut adopt_pid: Option<u32> = None;
-    let mut adopt_seed_fd: Option<RawFd> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--" => {
-                command = args[i + 1..].to_vec();
-                break;
-            }
-            "--id" => {
-                i += 1;
-                id = args.get(i).cloned();
-            }
-            "--state-dir" => {
-                i += 1;
-                state_dir = args.get(i).map(PathBuf::from);
-            }
-            "--ready-fd" => {
-                i += 1;
-                ready_fd = args.get(i).and_then(|v| v.parse().ok());
-            }
-            "--adopt-master-fd" => {
-                i += 1;
-                adopt_master_fd = args.get(i).and_then(|v| v.parse().ok());
-            }
-            "--adopt-pid" => {
-                i += 1;
-                adopt_pid = args.get(i).and_then(|v| v.parse().ok());
-            }
-            "--adopt-seed-fd" => {
-                i += 1;
-                adopt_seed_fd = args.get(i).and_then(|v| v.parse().ok());
-            }
-            "--name" => {
-                i += 1;
-                name = args.get(i).cloned();
-            }
-            "--cwd" => {
-                i += 1;
-                cwd = args.get(i).cloned();
-            }
-            "--rows" => {
-                i += 1;
-                if let Some(v) = args.get(i).and_then(|v| v.parse().ok()) {
-                    size.rows = v;
-                }
-            }
-            "--cols" => {
-                i += 1;
-                if let Some(v) = args.get(i).and_then(|v| v.parse().ok()) {
-                    size.cols = v;
-                }
-            }
-            "--pixel-width" => {
-                i += 1;
-                if let Some(v) = args.get(i).and_then(|v| v.parse().ok()) {
-                    size.pixel_width = v;
-                }
-            }
-            "--pixel-height" => {
-                i += 1;
-                if let Some(v) = args.get(i).and_then(|v| v.parse().ok()) {
-                    size.pixel_height = v;
-                }
-            }
-            "--tag" => {
-                i += 1;
-                if let Some((k, v)) = args.get(i).and_then(|s| s.split_once('=')) {
-                    tags.push((k.to_owned(), v.to_owned()));
-                }
-            }
-            "--env" => {
-                i += 1;
-                if let Some((k, v)) = args.get(i).and_then(|s| s.split_once('=')) {
-                    env.push((k.to_owned(), v.to_owned()));
-                }
-            }
-            other => return Err(format!("unknown __holder flag '{other}'")),
-        }
-        i += 1;
-    }
-
-    let id = id.ok_or("missing --id")?;
-    if !paths::valid_session_id(&id) {
-        return Err(format!("invalid session id '{id}'"));
-    }
-    let adopt = match (adopt_master_fd, adopt_pid) {
-        (Some(master_fd), Some(child_pid)) => Some(AdoptConfig {
-            master_fd,
-            child_pid,
-            seed_fd: adopt_seed_fd,
-        }),
-        (None, None) => None,
-        _ => return Err("--adopt-master-fd and --adopt-pid must be provided together".into()),
-    };
-    let state_dir = state_dir.ok_or("missing --state-dir")?;
-    holder::run_holder(HolderConfig {
-        id,
-        state_dir,
-        ready_fd,
-        name,
-        cwd,
-        size,
-        tags,
-        command,
-        env,
-        adopt,
-    })
-    .map_err(|e| e.to_string())
-}
-
 fn cmd_serve(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(), String> {
     if let Some(h) = host {
         return crate::remote_cli::run_bridge_stdio(h, opts.allow_udp, opts.verbose);
     }
-    let dir = paths::state_dir().map_err(|e| e.to_string())?;
-    // `tyttyy listen` gives the connection as stdin and stdout, and says whose it is.
-    let (mut socket, mut peer) = (false, None);
-    let (mut listed, mut file) = (Vec::new(), None);
-    let mut args = args.into_iter();
-    while let Some(flag) = args.next() {
-        let mut value = || args.next().ok_or(format!("missing value for {flag}"));
-        match flag.as_str() {
-            "--socket" => socket = true,
-            "--peer-name" => peer.get_or_insert_with(Device::default).name = value()?,
-            "--peer-id" => peer.get_or_insert_with(Device::default).id = value()?,
-            "--device" => listed.push(value()?),
-            "--devices" => file = Some(value()?.into()),
-            _ => {}
-        }
-    }
-    if let Some(device) = peer {
-        let devices = Devices::new(listed, file, paths::devices_file());
-        front::watch_device(devices, device).map_err(|e| e.to_string())?;
-    }
-    front::run_serve(dir, socket).map_err(|e| e.to_string())
+    front::serve_from_args(args)
 }
 
 fn cmd_listen(host: Option<&str>, args: Vec<String>) -> Result<(), String> {
     if host.is_some() {
         return Err("listen works only on this machine".into());
     }
-    let mut config = listen::Config {
-        port: listen::DEFAULT_PORT,
-        check_identity: true,
-        owner: None,
-        devices: Vec::new(),
-        devices_file: None,
-        tailscaled: None,
-        trust_host: false,
-    };
-    let mut args = args.into_iter();
-    while let Some(flag) = args.next() {
-        let mut value = || args.next().ok_or(format!("missing value for {flag}"));
-        match flag.as_str() {
-            "--port" => config.port = value()?.parse().map_err(|_| "invalid --port")?,
-            "--owner" => config.owner = Some(value()?),
-            "--device" => config.devices.push(value()?),
-            "--devices" => config.devices_file = Some(value()?.into()),
-            "--no-identity-check" => config.check_identity = false,
-            "--trust-host" => config.trust_host = true,
-            "--tailscaled" => config.tailscaled = Some(value()?.into()),
-            other => return Err(format!("unknown flag '{other}'")),
-        }
-    }
-    listen::run(config).map_err(|e| e.to_string())
+    listen::run_from_args(args)
 }
 
 fn cmd_spawn(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(), String> {

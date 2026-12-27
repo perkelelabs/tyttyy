@@ -3,7 +3,9 @@
 use std::env;
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,16 +20,38 @@ static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// 2. `$XDG_STATE_HOME/tyttyy`
 /// 3. `$HOME/.local/state/tyttyy`
 pub fn state_dir() -> io::Result<PathBuf> {
+    // With administrator rights nothing of the environment counts, which the user can change:
+    // the tests, which may run over SSH, are the exception.
+    #[cfg(windows)]
+    if crate::elevated::is_elevated()
+        && !(cfg!(debug_assertions) && env::var_os("TYTTYY_STATE_DIR").is_some())
+    {
+        return crate::elevated::state_dir();
+    }
     if let Some(dir) = env::var_os("TYTTYY_STATE_DIR").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(dir));
     }
     if let Some(xdg) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(xdg).join("tyttyy"));
     }
+    default_state_dir()
+}
+
+#[cfg(unix)]
+fn default_state_dir() -> io::Result<PathBuf> {
     let home = env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
     Ok(PathBuf::from(home).join(".local/state/tyttyy"))
+}
+
+/// `%LOCALAPPDATA%\tyttyy`: only the user, SYSTEM and administrators get in there.
+#[cfg(windows)]
+fn default_state_dir() -> io::Result<PathBuf> {
+    let local = env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is not set"))?;
+    Ok(PathBuf::from(local).join("tyttyy"))
 }
 
 /// The devices that get in through `tyttyy listen` and `pytty`.
@@ -37,7 +61,11 @@ pub fn devices_file() -> Option<PathBuf> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     };
+    #[cfg(unix)]
     let config = set("XDG_CONFIG_HOME").or_else(|| Some(set("HOME")?.join(".config")))?;
+    // pytty names the same file.
+    #[cfg(windows)]
+    let config = set("APPDATA")?;
     Some(config.join("tyttyy/devices"))
 }
 
@@ -81,8 +109,9 @@ pub fn socket_path(state_dir: &Path, session_id: &str) -> PathBuf {
 /// Create `dir` and enforce mode `0700`.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let perms = fs::Permissions::from_mode(0o700);
-    fs::set_permissions(dir, perms)?;
+    // On Windows the folder has the access rules of its parent.
+    #[cfg(unix)]
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
@@ -94,6 +123,7 @@ pub fn ensure_state_dirs(state_dir: &Path) -> io::Result<PathBuf> {
     Ok(sessions)
 }
 
+#[cfg(unix)]
 /// Set Unix socket file permissions to `0600`.
 pub fn set_private_socket(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
@@ -129,6 +159,7 @@ pub fn valid_session_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+#[cfg(unix)]
 /// Verify that the peer on a Unix domain socket runs as the same effective UID.
 pub fn check_peer_uid(stream: &UnixStream) -> io::Result<()> {
     let my_uid = rustix::process::geteuid().as_raw();
@@ -142,6 +173,7 @@ pub fn check_peer_uid(stream: &UnixStream) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[cfg(target_os = "linux")]
 pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     use std::os::fd::AsRawFd;
@@ -168,6 +200,7 @@ pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     Ok(cred.uid)
 }
 
+#[cfg(unix)]
 #[cfg(target_os = "macos")]
 pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     use std::os::fd::AsRawFd;
@@ -180,7 +213,7 @@ pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     Ok(uid)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 pub(crate) fn peer_uid(_stream: &UnixStream) -> io::Result<u32> {
     Ok(rustix::process::geteuid().as_raw())
 }

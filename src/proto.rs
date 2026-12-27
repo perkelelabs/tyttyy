@@ -7,7 +7,10 @@
 //! Within a major version, trailing bytes after known fields are ignored, unknown
 //! requests receive `Failed("unknown request")`, and unknown replies are dropped.
 
-use std::io::{self, IoSlice, IoSliceMut, Read, Write};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::io::{IoSlice, IoSliceMut};
+#[cfg(unix)]
 use std::mem::MaybeUninit;
 #[cfg(unix)]
 use std::os::fd::{BorrowedFd, OwnedFd};
@@ -242,12 +245,12 @@ pub(crate) fn read_frame_header(
     )))
 }
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 const SCM_SEND_FLAGS: SendFlags = SendFlags::NOSIGNAL;
 #[cfg(target_vendor = "apple")]
 const SCM_SEND_FLAGS: SendFlags = SendFlags::empty();
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 const SCM_RECV_FLAGS: RecvFlags = RecvFlags::CMSG_CLOEXEC;
 #[cfg(target_vendor = "apple")]
 const SCM_RECV_FLAGS: RecvFlags = RecvFlags::empty();

@@ -4,9 +4,11 @@
 //! one Unix domain socket speaking the small, stable holder protocol.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::{self, BufReader, BufWriter, Write};
+#[cfg(unix)]
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,15 +18,19 @@ use std::time::{Duration, Instant};
 use parking_lot::{Condvar, Mutex};
 
 use crate::paths;
+#[cfg(unix)]
+use crate::proto::{AdoptRequest, recv_frame_with_fd, send_frame_with_fd};
 use crate::proto::{
-    AdoptRequest, ExitStatus, HolderReply, HolderRequest, PROTOCOL_MAJOR, PROTOCOL_MINOR, PtySize,
-    SessionEvent, SessionLifecycle, SessionSummary, UNKNOWN_REQUEST, read_frame,
-    recv_frame_with_fd, send_frame_with_fd, write_frame,
+    ExitStatus, HolderReply, HolderRequest, PROTOCOL_MAJOR, PROTOCOL_MINOR, PtySize, SessionEvent,
+    SessionLifecycle, SessionSummary, UNKNOWN_REQUEST, read_frame, write_frame,
 };
-use crate::pty::{self, SpawnedPty};
+#[cfg(unix)]
+use crate::pty;
 use crate::ring::OutputRing;
 use crate::scope;
+use crate::sock::{UnixListener, UnixStream};
 use crate::state::{InputDecision, SessionStateMachine};
+use crate::terminal::Terminal;
 use crate::vt::HolderVt;
 
 /// Per-client outbound byte buffer limit before dropping pending `Output` and flagging `Resync`.
@@ -33,9 +39,9 @@ const CLIENT_QUEUE_LIMIT: usize = 512 << 10;
 /// Adopted PTY configuration passed to `tyttyy __holder --adopt-*`.
 #[derive(Clone, Debug)]
 pub struct AdoptConfig {
-    pub master_fd: RawFd,
+    pub master_fd: i32,
     pub child_pid: u32,
-    pub seed_fd: Option<RawFd>,
+    pub seed_fd: Option<i32>,
 }
 
 /// Arguments passed to `tyttyy __holder`.
@@ -43,7 +49,8 @@ pub struct AdoptConfig {
 pub struct HolderConfig {
     pub id: String,
     pub state_dir: PathBuf,
-    pub ready_fd: Option<RawFd>,
+    /// Where to say "ok" once the socket listens. On Windows any value means stdout.
+    pub ready_fd: Option<i32>,
     pub name: Option<String>,
     pub cwd: Option<String>,
     pub size: PtySize,
@@ -179,12 +186,11 @@ struct HolderShared {
     tags: Vec<(String, String)>,
     created_unix_ms: u64,
     retention: Duration,
-    master: OwnedFd,
-    child_pid: rustix::process::Pid,
+    term: Terminal,
+    #[cfg(unix)]
     adopted: bool,
     reader_pause: Mutex<ReaderPause>,
     reader_cv: Condvar,
-    wake_tx: OwnedFd,
     shutdown: AtomicBool,
     next_client_id: AtomicU64,
     inner: Mutex<HolderInner>,
@@ -251,233 +257,247 @@ impl HolderShared {
             }
         }
     }
+}
 
-    fn write_pty(&self, data: &[u8]) {
-        let mut remaining = data;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !remaining.is_empty() {
-            match rustix::io::write(&self.master, remaining) {
-                Ok(0) => break,
-                Ok(n) => remaining = &remaining[n..],
-                Err(rustix::io::Errno::AGAIN) | Err(rustix::io::Errno::INTR) => {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    let mut pfd = libc::pollfd {
-                        fd: self.master.as_raw_fd(),
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    };
-                    unsafe {
-                        libc::poll(&mut pfd, 1, 10);
-                    }
-                }
-                Err(_) => break,
-            }
-        }
+/// The program in its terminal, as a new holder has it.
+struct Started {
+    term: Terminal,
+    reader: Reader,
+    command: Vec<String>,
+    #[cfg(unix)]
+    adopted: bool,
+    /// Output from before the holder had the terminal.
+    seed: Vec<u8>,
+}
+
+/// What the reader thread reads from.
+#[cfg(unix)]
+type Reader = OwnedFd;
+#[cfg(windows)]
+type Reader = std::sync::mpsc::Receiver<crate::terminal::Event>;
+
+fn session_env(cfg: &HolderConfig) -> Vec<(String, String)> {
+    let mut env = cfg.env.clone();
+    env.push(("TYTTYY_SESSION".to_owned(), cfg.id.clone()));
+    env.push((
+        "TYTTYY_STATE_DIR".to_owned(),
+        cfg.state_dir.to_string_lossy().into_owned(),
+    ));
+    env
+}
+
+fn context(what: &str) -> impl Fn(io::Error) -> io::Error {
+    move |err| io::Error::new(err.kind(), format!("{what}: {err}"))
+}
+
+#[cfg(windows)]
+fn start_terminal(cfg: &HolderConfig) -> io::Result<Started> {
+    if cfg.adopt.is_some() {
+        return Err(io::Error::other("adopt: not possible on Windows"));
+    }
+    let env = session_env(cfg);
+    let (term, reader) = Terminal::spawn(&cfg.command, cfg.cwd.as_deref(), &env, cfg.size)
+        .map_err(context("spawn"))?;
+    let command = if cfg.command.is_empty() {
+        vec![
+            crate::conpty::default_shell()
+                .to_string_lossy()
+                .into_owned(),
+        ]
+    } else {
+        cfg.command.clone()
+    };
+    Ok(Started {
+        term,
+        reader,
+        command,
+        seed: Vec::new(),
+    })
+}
+
+#[cfg(unix)]
+fn start_terminal(cfg: &HolderConfig) -> io::Result<Started> {
+    let Some(adopt) = &cfg.adopt else {
+        let env = session_env(cfg);
+        let spawned = pty::spawn_pty(&cfg.command, cfg.cwd.as_deref(), &env, cfg.size)
+            .map_err(context("spawn"))?;
+        let (term, reader) =
+            Terminal::new(spawned.master, spawned.pid).map_err(context("wake pipe"))?;
+        return Ok(Started {
+            term,
+            reader,
+            command: spawned.command,
+            adopted: false,
+            seed: Vec::new(),
+        });
+    };
+
+    if adopt.master_fd <= 2 {
+        return Err(io::Error::other(format!(
+            "adopt: invalid adopt master fd {}",
+            adopt.master_fd
+        )));
+    }
+    // SAFETY: the launcher passed this descriptor on to us, and nothing else owns it here.
+    let master = unsafe { OwnedFd::from_raw_fd(adopt.master_fd) };
+    rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC)
+        .map_err(|err| context("adopt cloexec")(err.into()))?;
+    if !pty::is_tty(&master) {
+        return Err(io::Error::other(
+            "adopt: adopted descriptor is not a terminal",
+        ));
+    }
+    pty::set_nonblocking(&master).map_err(context("adopt nonblock"))?;
+    let pid = i32::try_from(adopt.child_pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or_else(|| io::Error::other(format!("adopt: invalid adopt pid {}", adopt.child_pid)))?;
+    let mut seed = Vec::new();
+    if let Some(sfd) = adopt.seed_fd {
+        // SAFETY: as for the master.
+        let mut f = unsafe { std::fs::File::from_raw_fd(sfd) };
+        let _ = rustix::io::fcntl_setfd(f.as_fd(), rustix::io::FdFlags::CLOEXEC);
+        let _ = f.seek(SeekFrom::Start(0));
+        f.read_to_end(&mut seed).map_err(context("adopt seed"))?;
+    }
+    let command = if cfg.command.is_empty() {
+        vec!["sh".to_owned()]
+    } else {
+        cfg.command.clone()
+    };
+    let (term, reader) = Terminal::new(master, pid).map_err(context("wake pipe"))?;
+    Ok(Started {
+        term,
+        reader,
+        command,
+        adopted: true,
+        seed,
+    })
+}
+
+#[cfg(unix)]
+fn notify_ready(cfg_ready: Option<i32>, msg: &str) {
+    if let Some(fd) = cfg_ready {
+        pty::notify_ready(fd, msg);
+    }
+}
+
+#[cfg(windows)]
+fn notify_ready(cfg_ready: Option<i32>, msg: &str) {
+    if cfg_ready.is_some() {
+        let mut out = io::stdout();
+        let _ = writeln!(out, "{msg}").and_then(|()| out.flush());
     }
 }
 
 /// Entrypoint for `tyttyy __holder`.
 pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
-    // Ensure the inherited ready pipe is never leaked to busctl or the PTY child.
-    if let Some(fd) = cfg.ready_fd {
-        let _ = rustix::io::fcntl_setfd(
-            unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) },
-            rustix::io::FdFlags::CLOEXEC,
-        );
-    }
-
-    // Ignore SIGHUP so closing the launcher never kills the holder.
-    unsafe {
-        libc::signal(libc::SIGHUP, libc::SIG_IGN);
-    }
-
-    let sessions_dir = match paths::ensure_state_dirs(&cfg.state_dir) {
-        Ok(d) => d,
-        Err(err) => {
-            if let Some(fd) = cfg.ready_fd {
-                pty::notify_ready(fd, &format!("state dir: {err}"));
-            }
-            return Err(err);
+    #[cfg(unix)]
+    {
+        // Ensure the inherited ready pipe is never leaked to busctl or the PTY child.
+        if let Some(fd) = cfg.ready_fd {
+            let _ = rustix::io::fcntl_setfd(
+                unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) },
+                rustix::io::FdFlags::CLOEXEC,
+            );
         }
-    };
+        // Ignore SIGHUP so closing the launcher never kills the holder.
+        unsafe {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        }
+    }
+
+    let ready = cfg.ready_fd;
+    match start_holder(cfg) {
+        Ok((shared, listener, reader, sock_path)) => {
+            notify_ready(ready, "ok");
+            accept_loop(shared, listener);
+            let _ = reader.join();
+            let _ = std::fs::remove_file(&sock_path);
+            Ok(())
+        }
+        Err(err) => {
+            notify_ready(ready, &err.to_string());
+            Err(err)
+        }
+    }
+}
+
+type Holder = (
+    Arc<HolderShared>,
+    UnixListener,
+    thread::JoinHandle<()>,
+    PathBuf,
+);
+
+/// Starts the program and publishes the socket. Removes what it made when it fails.
+fn start_holder(cfg: HolderConfig) -> io::Result<Holder> {
+    let sessions_dir = paths::ensure_state_dirs(&cfg.state_dir).map_err(context("state dir"))?;
     let sock_path = sessions_dir.join(format!("{}.sock", cfg.id));
     let tmp_sock_path = sessions_dir.join(format!("{}.tmp", cfg.id));
     // Never replace a live or concurrently starting holder, even on an ID collision.
-    if sock_path.try_exists()? {
-        let err = io::Error::new(io::ErrorKind::AlreadyExists, "session ID already in use");
-        if let Some(fd) = cfg.ready_fd {
-            pty::notify_ready(fd, &err.to_string());
-        }
-        return Err(err);
+    // Not `try_exists`: Windows cannot follow a socket file.
+    if sock_path.symlink_metadata().is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "session ID already in use",
+        ));
     }
 
-    let listener = match UnixListener::bind(&tmp_sock_path) {
-        Ok(l) => l,
-        Err(err) => {
-            if let Some(fd) = cfg.ready_fd {
-                pty::notify_ready(fd, &format!("bind: {err}"));
-            }
-            return Err(err);
-        }
-    };
-    if let Err(err) = paths::set_private_socket(&tmp_sock_path) {
-        let _ = std::fs::remove_file(&tmp_sock_path);
-        if let Some(fd) = cfg.ready_fd {
-            pty::notify_ready(fd, &format!("chmod: {err}"));
-        }
-        return Err(err);
-    }
-    if let Err(err) = listener.set_nonblocking(true) {
-        let _ = std::fs::remove_file(&tmp_sock_path);
-        if let Some(fd) = cfg.ready_fd {
-            pty::notify_ready(fd, &format!("nonblock: {err}"));
-        }
-        return Err(err);
-    }
+    let listener = UnixListener::bind(&tmp_sock_path).map_err(context("bind"))?;
+    let result = start_session(cfg, &listener, &tmp_sock_path, &sock_path);
+    let _ = std::fs::remove_file(&tmp_sock_path);
+    result.map(|(shared, reader)| (shared, listener, reader, sock_path))
+}
+
+fn start_session(
+    cfg: HolderConfig,
+    listener: &UnixListener,
+    tmp_sock_path: &Path,
+    sock_path: &Path,
+) -> io::Result<(Arc<HolderShared>, thread::JoinHandle<()>)> {
+    #[cfg(unix)]
+    paths::set_private_socket(tmp_sock_path).map_err(context("chmod"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(context("nonblock"))?;
 
     scope::enter_holder_scope(&cfg.id);
 
-    let (spawned, adopted, seed) = if let Some(adopt) = cfg.adopt {
-        if adopt.master_fd <= 2 {
-            let _ = std::fs::remove_file(&tmp_sock_path);
-            let err = io::Error::other(format!("invalid adopt master fd {}", adopt.master_fd));
-            if let Some(fd) = cfg.ready_fd {
-                pty::notify_ready(fd, &format!("adopt: {err}"));
-            }
-            return Err(err);
-        }
-        let master = unsafe { OwnedFd::from_raw_fd(adopt.master_fd) };
-        if let Err(err) = rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC) {
-            let _ = std::fs::remove_file(&tmp_sock_path);
-            if let Some(fd) = cfg.ready_fd {
-                pty::notify_ready(fd, &format!("adopt cloexec: {err}"));
-            }
-            return Err(err.into());
-        }
-        if !pty::is_tty(&master) {
-            let _ = std::fs::remove_file(&tmp_sock_path);
-            let err = io::Error::other("adopted descriptor is not a terminal");
-            if let Some(fd) = cfg.ready_fd {
-                pty::notify_ready(fd, &format!("adopt: {err}"));
-            }
-            return Err(err);
-        }
-        if let Err(err) = pty::set_nonblocking(&master) {
-            let _ = std::fs::remove_file(&tmp_sock_path);
-            if let Some(fd) = cfg.ready_fd {
-                pty::notify_ready(fd, &format!("adopt nonblock: {err}"));
-            }
-            return Err(err);
-        }
-        let Some(pid) = i32::try_from(adopt.child_pid)
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-        else {
-            let _ = std::fs::remove_file(&tmp_sock_path);
-            let err = io::Error::other(format!("invalid adopt pid {}", adopt.child_pid));
-            if let Some(fd) = cfg.ready_fd {
-                pty::notify_ready(fd, &format!("adopt: {err}"));
-            }
-            return Err(err);
-        };
-        let mut seed_bytes = Vec::new();
-        if let Some(sfd) = adopt.seed_fd {
-            let mut f = unsafe { std::fs::File::from_raw_fd(sfd) };
-            let _ = rustix::io::fcntl_setfd(f.as_fd(), rustix::io::FdFlags::CLOEXEC);
-            let _ = f.seek(SeekFrom::Start(0));
-            if let Err(err) = f.read_to_end(&mut seed_bytes) {
-                let _ = std::fs::remove_file(&tmp_sock_path);
-                if let Some(fd) = cfg.ready_fd {
-                    pty::notify_ready(fd, &format!("adopt seed: {err}"));
-                }
-                return Err(err);
-            }
-        }
-        let cmd = if cfg.command.is_empty() {
-            vec!["sh".to_owned()]
-        } else {
-            cfg.command.clone()
-        };
-        (
-            SpawnedPty {
-                master,
-                pid,
-                command: cmd,
-            },
-            true,
-            seed_bytes,
-        )
-    } else {
-        let mut env = cfg.env.clone();
-        env.push(("TYTTYY_SESSION".to_owned(), cfg.id.clone()));
-        env.push((
-            "TYTTYY_STATE_DIR".to_owned(),
-            cfg.state_dir.to_string_lossy().into_owned(),
-        ));
-        let s = match pty::spawn_pty(&cfg.command, cfg.cwd.as_deref(), &env, cfg.size) {
-            Ok(s) => s,
-            Err(err) => {
-                let _ = std::fs::remove_file(&tmp_sock_path);
-                if let Some(fd) = cfg.ready_fd {
-                    pty::notify_ready(fd, &format!("spawn: {err}"));
-                }
-                return Err(err);
-            }
-        };
-        (s, false, Vec::new())
-    };
+    let started = start_terminal(&cfg)?;
 
-    let init_size = if adopted && (cfg.size.rows == 0 || cfg.size.cols == 0) {
-        pty::query_winsize(&spawned.master).unwrap_or_default()
+    #[cfg(unix)]
+    let init_size = if started.adopted && (cfg.size.rows == 0 || cfg.size.cols == 0) {
+        pty::query_winsize(&started.term.master).unwrap_or_default()
     } else {
         cfg.size
     };
+    #[cfg(windows)]
+    let init_size = cfg.size;
 
-    let mut vt = match HolderVt::new(init_size) {
-        Ok(v) => v,
-        Err(err) => {
-            let _ = std::fs::remove_file(&tmp_sock_path);
-            if let Some(fd) = cfg.ready_fd {
-                pty::notify_ready(fd, &err);
-            }
-            return Err(io::Error::other(err));
-        }
-    };
+    let mut vt = HolderVt::new(init_size).map_err(io::Error::other)?;
     let mut ring = OutputRing::new(paths::ring_bytes());
-    if !seed.is_empty() {
-        let _ = vt.feed(&seed);
-        ring.push(&seed);
+    if !started.seed.is_empty() {
+        let _ = vt.feed(&started.seed);
+        ring.push(&started.seed);
     }
 
-    let (wake_rx, wake_tx) = match pty::wake_pipe() {
-        Ok(pair) => pair,
-        Err(err) => {
-            let _ = std::fs::remove_file(&tmp_sock_path);
-            if let Some(fd) = cfg.ready_fd {
-                pty::notify_ready(fd, &format!("wake pipe: {err}"));
-            }
-            return Err(err);
-        }
-    };
-    let echo = pty::echo_enabled(&spawned.master);
-    let fg = pty::foreground_process(&spawned.master);
+    let echo = started.term.echo_enabled();
+    let fg = started.term.foreground_process();
 
     let shared = Arc::new(HolderShared {
         id: cfg.id,
         name: cfg.name,
-        command: spawned.command,
+        command: started.command,
         cwd: cfg.cwd,
         tags: cfg.tags,
         created_unix_ms: paths::now_unix_ms(),
         retention: Duration::from_secs(paths::retention_secs()),
-        master: spawned.master,
-        child_pid: spawned.pid,
-        adopted,
+        term: started.term,
+        #[cfg(unix)]
+        adopted: started.adopted,
         reader_pause: Mutex::new(ReaderPause::default()),
         reader_cv: Condvar::new(),
-        wake_tx,
         shutdown: AtomicBool::new(false),
         next_client_id: AtomicU64::new(1),
         inner: Mutex::new(HolderInner {
@@ -494,37 +514,127 @@ pub fn run_holder(cfg: HolderConfig) -> io::Result<()> {
 
     // Atomically publish the already-listening 0600 socket so watchers never see
     // a newly created `.sock` before `listen()` and permissions are ready.
-    if let Err(err) = std::fs::hard_link(&tmp_sock_path, &sock_path) {
-        let _ = std::fs::remove_file(&tmp_sock_path);
-        if let Some(fd) = cfg.ready_fd {
-            pty::notify_ready(fd, &format!("publish socket: {err}"));
-        }
-        return Err(err);
-    }
+    #[cfg(unix)]
+    std::fs::hard_link(tmp_sock_path, sock_path).map_err(context("publish socket"))?;
+    #[cfg(windows)]
+    std::fs::rename(tmp_sock_path, sock_path).map_err(context("publish socket"))?;
 
-    let _ = std::fs::remove_file(&tmp_sock_path);
     let reader_shared = shared.clone();
-    let reader_handle =
-        match thread::Builder::new().spawn(move || pty_reader_loop(reader_shared, wake_rx)) {
-            Ok(handle) => handle,
-            Err(err) => {
-                let _ = std::fs::remove_file(&sock_path);
-                if let Some(fd) = cfg.ready_fd {
-                    pty::notify_ready(fd, &format!("PTY reader: {err}"));
-                }
-                return Err(err);
-            }
-        };
-    if let Some(fd) = cfg.ready_fd {
-        pty::notify_ready(fd, "ok");
-    }
-
-    accept_loop(shared.clone(), listener);
-    let _ = reader_handle.join();
-    let _ = std::fs::remove_file(&sock_path);
-    Ok(())
+    let reader = started.reader;
+    let handle = thread::Builder::new()
+        .spawn(move || pty_reader_loop(reader_shared, reader))
+        .map_err(|err| {
+            let _ = std::fs::remove_file(sock_path);
+            context("PTY reader")(err)
+        })?;
+    Ok((shared, handle))
 }
 
+/// What is due now: echo acknowledgements and the name of the foreground program. Gives
+/// how long to wait for output, or `None` when the holder has to end.
+fn tick(shared: &HolderShared, open: bool) -> Option<Duration> {
+    let now = Instant::now();
+    let mut inner = shared.inner.lock();
+    if let Some(seq) = inner.sm.poll_echo_ack(now) {
+        let echo = inner.echo_enabled;
+        shared.broadcast_echo_ack(&inner, seq, echo);
+    }
+    if !open && inner.sm.should_exit(now, shared.retention) {
+        shared.shutdown.store(true, Ordering::Relaxed);
+        return None;
+    }
+    // Refresh foreground process periodically while running.
+    if open && now.saturating_duration_since(inner.last_fg_poll) >= Duration::from_secs(2) {
+        inner.last_fg_poll = now;
+        inner.foreground_process = shared.term.foreground_process();
+    }
+    let millis = match inner.sm.next_echo_deadline(now) {
+        Some(d) => d.as_millis().clamp(1, 200) as u64,
+        None if open => 100,
+        None => 200,
+    };
+    Some(Duration::from_millis(millis))
+}
+
+/// Takes `chunk` of output into the terminal state and passes it on to the clients.
+fn on_output(shared: &HolderShared, chunk: &[u8]) {
+    let echo = shared.term.echo_enabled();
+    let replies_to_send = {
+        let mut inner = shared.inner.lock();
+        let outcome = inner.vt.feed(chunk);
+        inner.ring.push(chunk);
+        inner.echo_enabled = echo;
+        let offset = inner.ring.end_offset();
+        let input_ack = inner.sm.last_input_ack();
+
+        if outcome.status_changed {
+            shared.broadcast_event(
+                &inner,
+                SessionEvent::StatusChanged {
+                    session: shared.id.clone(),
+                    status: outcome.status,
+                },
+            );
+        }
+
+        let client_ids: Vec<(u64, Arc<ClientHandle>)> = inner
+            .clients
+            .iter()
+            .filter(|(_, c)| c.is_attached())
+            .map(|(&id, c)| (id, c.clone()))
+            .collect();
+        for (cid, handle) in client_ids {
+            let overflowed = handle.push_output(offset, input_ack, echo, chunk.to_vec());
+            if overflowed {
+                inner.sm.mark_needs_resync(cid);
+            }
+        }
+
+        // Only answer VT queries when no writer is attached, avoiding
+        // duplicate replies while preventing detached programs from hanging.
+        if !inner.sm.has_writer() && !outcome.replies.is_empty() {
+            Some(outcome.replies)
+        } else {
+            None
+        }
+    };
+    if let Some(replies) = replies_to_send {
+        shared.term.write(&replies);
+    }
+}
+
+#[cfg(windows)]
+fn pty_reader_loop(shared: Arc<HolderShared>, events: Reader) {
+    use crate::terminal::Event;
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let mut open = true;
+    let mut exit: Option<(ExitStatus, Instant)> = None;
+    while let Some(wait) = tick(&shared, open) {
+        match events.recv_timeout(wait) {
+            Ok(Event::Output(chunk)) => on_output(&shared, &chunk),
+            Ok(Event::End) | Err(RecvTimeoutError::Disconnected) => open = false,
+            Ok(Event::Wake) | Err(RecvTimeoutError::Timeout) => {}
+        }
+        if exit.is_none()
+            && let Ok(Some(status)) = shared.term.try_wait()
+        {
+            exit = Some((status, Instant::now()));
+            // The console stays open after its program. Closing it brings the last of
+            // the output and then the end.
+            shared.term.close();
+        }
+        // The clients get the output before the exit, unless the end does not come.
+        if let Some((status, at)) = exit
+            && (!open || at.elapsed() >= Duration::from_secs(2))
+        {
+            open = false;
+            record_exit(&shared, status);
+        }
+    }
+}
+
+#[cfg(unix)]
 fn pty_reader_loop(shared: Arc<HolderShared>, wake_rx: OwnedFd) {
     let mut buf = [0u8; 32 * 1024];
     let mut pty_open = true;
@@ -534,35 +644,15 @@ fn pty_reader_loop(shared: Arc<HolderShared>, wake_rx: OwnedFd) {
             break;
         }
 
-        let now = Instant::now();
-        let timeout_ms = {
-            let mut inner = shared.inner.lock();
-            if let Some(seq) = inner.sm.poll_echo_ack(now) {
-                let echo = inner.echo_enabled;
-                shared.broadcast_echo_ack(&inner, seq, echo);
-            }
-            if !pty_open && inner.sm.should_exit(now, shared.retention) {
-                shared.shutdown.store(true, Ordering::Relaxed);
-                break;
-            }
-            // Refresh foreground process periodically while running.
-            if pty_open
-                && now.saturating_duration_since(inner.last_fg_poll) >= Duration::from_secs(2)
-            {
-                inner.last_fg_poll = now;
-                inner.foreground_process = pty::foreground_process(&shared.master);
-            }
-            match inner.sm.next_echo_deadline(now) {
-                Some(d) => d.as_millis().clamp(1, 200) as i32,
-                None if pty_open => 100,
-                None => 200,
-            }
+        let Some(wait) = tick(&shared, pty_open) else {
+            break;
         };
+        let timeout_ms = wait.as_millis() as i32;
 
         let mut pfds = [
             libc::pollfd {
                 fd: if pty_open {
-                    shared.master.as_raw_fd()
+                    shared.term.master.as_raw_fd()
                 } else {
                     -1
                 },
@@ -590,57 +680,13 @@ fn pty_reader_loop(shared: Arc<HolderShared>, wake_rx: OwnedFd) {
 
         if pty_open && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
             loop {
-                match rustix::io::read(&shared.master, &mut buf) {
+                match rustix::io::read(&shared.term.master, &mut buf) {
                     Ok(0) => {
                         pty_open = false;
                         break;
                     }
                     Ok(n) => {
-                        let chunk = &buf[..n];
-                        let echo = pty::echo_enabled(&shared.master);
-                        let replies_to_send = {
-                            let mut inner = shared.inner.lock();
-                            let outcome = inner.vt.feed(chunk);
-                            inner.ring.push(chunk);
-                            inner.echo_enabled = echo;
-                            let offset = inner.ring.end_offset();
-                            let input_ack = inner.sm.last_input_ack();
-
-                            if outcome.status_changed {
-                                shared.broadcast_event(
-                                    &inner,
-                                    SessionEvent::StatusChanged {
-                                        session: shared.id.clone(),
-                                        status: outcome.status,
-                                    },
-                                );
-                            }
-
-                            let client_ids: Vec<(u64, Arc<ClientHandle>)> = inner
-                                .clients
-                                .iter()
-                                .filter(|(_, c)| c.is_attached())
-                                .map(|(&id, c)| (id, c.clone()))
-                                .collect();
-                            for (cid, handle) in client_ids {
-                                let overflowed =
-                                    handle.push_output(offset, input_ack, echo, chunk.to_vec());
-                                if overflowed {
-                                    inner.sm.mark_needs_resync(cid);
-                                }
-                            }
-
-                            // Only answer VT queries when no writer is attached, avoiding
-                            // duplicate replies while preventing detached programs from hanging.
-                            if !inner.sm.has_writer() && !outcome.replies.is_empty() {
-                                Some(outcome.replies)
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(replies) = replies_to_send {
-                            shared.write_pty(&replies);
-                        }
+                        on_output(&shared, &buf[..n]);
                     }
                     Err(rustix::io::Errno::AGAIN) => break,
                     Err(rustix::io::Errno::INTR) => continue,
@@ -670,7 +716,7 @@ fn pty_reader_loop(shared: Arc<HolderShared>, wake_rx: OwnedFd) {
                     },
                 );
             }
-        } else if let Ok(Some(status)) = pty::try_wait(shared.child_pid) {
+        } else if let Ok(Some(status)) = shared.term.try_wait() {
             record_exit(&shared, status);
             if !pty_open {
                 let inner = shared.inner.lock();
@@ -683,7 +729,7 @@ fn pty_reader_loop(shared: Arc<HolderShared>, wake_rx: OwnedFd) {
             // Brief grace wait to reap child status after slave EOF.
             let deadline = Instant::now() + Duration::from_millis(500);
             let status = loop {
-                if let Ok(Some(st)) = pty::try_wait(shared.child_pid) {
+                if let Ok(Some(st)) = shared.term.try_wait() {
                     break st;
                 }
                 if Instant::now() >= deadline {
@@ -715,6 +761,9 @@ fn accept_loop(shared: Arc<HolderShared>, listener: UnixListener) {
     while !shared.shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
+                // Windows does not tell who connects: the folder of the socket keeps
+                // others out.
+                #[cfg(unix)]
                 if paths::check_peer_uid(&stream).is_err() {
                     continue;
                 }
@@ -740,14 +789,19 @@ fn accept_loop(shared: Arc<HolderShared>, listener: UnixListener) {
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                let mut pfd = libc::pollfd {
-                    fd: listener.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                unsafe {
-                    libc::poll(&mut pfd, 1, 100);
+                #[cfg(unix)]
+                {
+                    let mut pfd = libc::pollfd {
+                        fd: listener.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    unsafe {
+                        libc::poll(&mut pfd, 1, 100);
+                    }
                 }
+                #[cfg(windows)]
+                thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
                 thread::sleep(Duration::from_millis(50));
@@ -793,13 +847,20 @@ fn serve_client(
             match next {
                 Some(Ok((req_id, reply, attach_master))) => {
                     let (tag, body) = reply.encode();
+                    #[cfg(windows)]
+                    let _ = attach_master;
+                    #[cfg(windows)]
+                    if write_frame(&mut w, tag, req_id, &body).is_err() {
+                        break;
+                    }
+                    #[cfg(unix)]
                     if attach_master {
                         if send_frame_with_fd(
                             w.get_ref(),
                             tag,
                             req_id,
                             &body,
-                            Some(writer_shared.master.as_fd()),
+                            Some(writer_shared.term.master.as_fd()),
                         )
                         .is_ok()
                         {
@@ -878,10 +939,10 @@ fn write_input(
     data: &[u8],
 ) {
     if decision == InputDecision::Accept {
-        shared.write_pty(data);
+        shared.term.write(data);
     }
     if matches!(decision, InputDecision::Accept | InputDecision::NotActive) {
-        pty::ring_wake(&shared.wake_tx);
+        shared.term.wake();
     }
     if req_id != 0 {
         handle.push_reply(
@@ -923,7 +984,7 @@ fn handle_holder_request(
         }
         HolderRequest::Info => {
             let mut inner = shared.inner.lock();
-            inner.foreground_process = pty::foreground_process(&shared.master);
+            inner.foreground_process = shared.term.foreground_process();
             let summary = shared.summary(&inner);
             handle.push_reply(req_id, HolderReply::Info(summary));
         }
@@ -969,7 +1030,7 @@ fn handle_holder_request(
                     echo_enabled: inner.echo_enabled,
                     size: inner.size,
                     last_input_ack: inner.sm.last_input_ack(),
-                    child_pid: shared.child_pid.as_raw_pid().unsigned_abs(),
+                    child_pid: shared.term.pid(),
                 };
                 let already_exited = match inner.sm.lifecycle() {
                     SessionLifecycle::Exited(status) => Some(status),
@@ -1009,7 +1070,7 @@ fn handle_holder_request(
                 shared.broadcast_event(&inner, ev);
             }
             handle.push_reply(req_id, HolderReply::Ok);
-            pty::ring_wake(&shared.wake_tx);
+            shared.term.wake();
         }
         HolderRequest::Input { seq, data } => {
             let decision = {
@@ -1046,7 +1107,7 @@ fn handle_holder_request(
             };
             match decision {
                 InputDecision::Accept => {
-                    let _ = pty::resize_pty(&shared.master, size);
+                    let _ = shared.term.resize(size);
                     if req_id != 0 {
                         handle.push_reply(req_id, HolderReply::Ok);
                     }
@@ -1097,7 +1158,7 @@ fn handle_holder_request(
             handle.push_reply(req_id, HolderReply::History(data));
         }
         HolderRequest::Kill { signal } => {
-            let res = pty::kill_process_group(shared.child_pid, signal);
+            let res = shared.term.kill(signal);
             match res {
                 Ok(()) => handle.push_reply(req_id, HolderReply::Ok),
                 Err(err) => handle.push_reply(req_id, HolderReply::Failed(err.to_string())),
@@ -1110,7 +1171,7 @@ fn handle_holder_request(
             };
             if ok {
                 handle.push_reply(req_id, HolderReply::Ok);
-                pty::ring_wake(&shared.wake_tx);
+                shared.term.wake();
             } else {
                 handle.push_reply(
                     req_id,
@@ -1122,6 +1183,12 @@ fn handle_holder_request(
             handle.set_subscribed(enabled);
             handle.push_reply(req_id, HolderReply::Ok);
         }
+        #[cfg(windows)]
+        HolderRequest::HandOff => handle.push_reply(
+            req_id,
+            HolderReply::Failed("a pseudo console cannot be handed off".into()),
+        ),
+        #[cfg(unix)]
         HolderRequest::HandOff => {
             {
                 let inner = shared.inner.lock();
@@ -1143,7 +1210,7 @@ fn handle_holder_request(
                     return;
                 }
                 pause.requester = Some(client_id);
-                pty::ring_wake(&shared.wake_tx);
+                shared.term.wake();
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while !pause.paused {
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1167,8 +1234,10 @@ fn handle_holder_request(
             }
             let reply = {
                 let inner = shared.inner.lock();
-                let child_pid = shared.child_pid.as_raw_pid().unsigned_abs();
-                let cwd = pty::process_cwd(child_pid)
+                let child_pid = shared.term.pid();
+                let cwd = shared
+                    .term
+                    .process_cwd(child_pid)
                     .map(|p| p.to_string_lossy().into_owned())
                     .or_else(|| shared.cwd.clone());
                 HolderReply::HandedOff {
@@ -1184,12 +1253,12 @@ fn handle_holder_request(
             handle.push_reply_with_master(req_id, reply, true);
         }
         HolderRequest::ProcessInfo => {
-            let child_pid = shared.child_pid.as_raw_pid().unsigned_abs();
-            let fg = pty::foreground_info(&shared.master);
+            let child_pid = shared.term.pid();
+            let fg = shared.term.foreground_info();
             let cwd = fg
                 .as_ref()
-                .and_then(|f| pty::process_cwd(f.pid))
-                .or_else(|| pty::process_cwd(child_pid))
+                .and_then(|f| shared.term.process_cwd(f.pid))
+                .or_else(|| shared.term.process_cwd(child_pid))
                 .map(|p| p.to_string_lossy().into_owned())
                 .or_else(|| shared.cwd.clone());
             {
@@ -1229,13 +1298,145 @@ fn cleanup_client(shared: &HolderShared, client_id: u64, handle: &Arc<ClientHand
         let inner = shared.inner.lock();
         shared.broadcast_event(&inner, ev);
     }
-    pty::ring_wake(&shared.wake_tx);
+    shared.term.wake();
+}
+
+/// `tyttyy __holder`: reads its arguments and runs it.
+pub fn run_from_args(args: Vec<String>) -> Result<(), String> {
+    let mut id = None;
+    let mut state_dir = None;
+    let mut ready_fd: Option<i32> = None;
+    let mut name = None;
+    let mut cwd = None;
+    let mut size = PtySize::default();
+    let mut tags = Vec::new();
+    let mut env = Vec::new();
+    let mut command = Vec::new();
+    let mut adopt_master_fd: Option<i32> = None;
+    let mut adopt_pid: Option<u32> = None;
+    let mut adopt_seed_fd: Option<i32> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                command = args[i + 1..].to_vec();
+                break;
+            }
+            "--id" => {
+                i += 1;
+                id = args.get(i).cloned();
+            }
+            "--state-dir" => {
+                i += 1;
+                state_dir = args.get(i).map(PathBuf::from);
+            }
+            "--ready-fd" => {
+                i += 1;
+                ready_fd = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--adopt-master-fd" => {
+                i += 1;
+                adopt_master_fd = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--adopt-pid" => {
+                i += 1;
+                adopt_pid = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--adopt-seed-fd" => {
+                i += 1;
+                adopt_seed_fd = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--name" => {
+                i += 1;
+                name = args.get(i).cloned();
+            }
+            "--cwd" => {
+                i += 1;
+                cwd = args.get(i).cloned();
+            }
+            "--rows" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse().ok()) {
+                    size.rows = v;
+                }
+            }
+            "--cols" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse().ok()) {
+                    size.cols = v;
+                }
+            }
+            "--pixel-width" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse().ok()) {
+                    size.pixel_width = v;
+                }
+            }
+            "--pixel-height" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse().ok()) {
+                    size.pixel_height = v;
+                }
+            }
+            "--tag" => {
+                i += 1;
+                if let Some((k, v)) = args.get(i).and_then(|s| s.split_once('=')) {
+                    tags.push((k.to_owned(), v.to_owned()));
+                }
+            }
+            "--env" => {
+                i += 1;
+                if let Some((k, v)) = args.get(i).and_then(|s| s.split_once('=')) {
+                    env.push((k.to_owned(), v.to_owned()));
+                }
+            }
+            other => return Err(format!("unknown __holder flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    let id = id.ok_or("missing --id")?;
+    if !paths::valid_session_id(&id) {
+        return Err(format!("invalid session id '{id}'"));
+    }
+    let adopt = match (adopt_master_fd, adopt_pid) {
+        (Some(master_fd), Some(child_pid)) => Some(AdoptConfig {
+            master_fd,
+            child_pid,
+            seed_fd: adopt_seed_fd,
+        }),
+        (None, None) => None,
+        _ => return Err("--adopt-master-fd and --adopt-pid must be provided together".into()),
+    };
+    let state_dir = state_dir.ok_or("missing --state-dir")?;
+    run_holder(HolderConfig {
+        id,
+        state_dir,
+        ready_fd,
+        name,
+        cwd,
+        size,
+        tags,
+        command,
+        env,
+        adopt,
+    })
+    .map_err(|e| e.to_string())
 }
 
 pub(crate) const HOLDER_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Bound the connect itself too: a stopped holder can have a full listen queue.
+#[cfg(windows)]
+fn dial_holder(path: &Path) -> io::Result<UnixStream> {
+    let stream = UnixStream::connect(path)?;
+    stream.set_write_timeout(Some(DISCOVERY_TIMEOUT))?;
+    Ok(stream)
+}
+
+#[cfg(unix)]
 fn dial_holder(path: &Path) -> io::Result<UnixStream> {
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, connect, socket};
 
@@ -1251,6 +1452,7 @@ fn dial_holder(path: &Path) -> io::Result<UnixStream> {
 /// Returns the session and the minor version of the holder too.
 pub fn connect_holder(path: &Path) -> io::Result<(UnixStream, String, u16)> {
     let stream = dial_holder(path)?;
+    #[cfg(unix)]
     paths::check_peer_uid(&stream)?;
     stream.set_read_timeout(Some(DISCOVERY_TIMEOUT))?;
     let (tag, body) = HolderRequest::Hello {
@@ -1353,10 +1555,69 @@ pub fn spawn_holder_process(
         args.extend(command.iter().cloned());
     }
 
+    #[cfg(unix)]
     pty::spawn_detached_holder(&exe, &args, &log_path)?;
+    #[cfg(windows)]
+    spawn_detached_holder(&exe, &args, &log_path)?;
     Ok(id)
 }
 
+/// Starts the holder without a console of its own and waits until it says "ok" on stdout.
+#[cfg(windows)]
+pub fn spawn_detached_holder(exe: &Path, args: &[String], stderr_log: &Path) -> io::Result<()> {
+    use std::io::BufRead;
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+    };
+
+    // The holder must not keep the pipes of this process open: whoever reads them would
+    // wait as long as the session lives.
+    for handle in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: a flag of our own handle. It fails for no handle, which needs nothing.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    }
+
+    let spawn = |flags| -> io::Result<std::process::Child> {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(stderr_log)?;
+        Command::new(exe)
+            .arg(&args[0])
+            .args(["--ready-fd", "1"])
+            .args(&args[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(log)
+            .creation_flags(flags)
+            .spawn()
+    };
+    let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    // sshd ends its job with the connection. A job can also forbid to leave it.
+    let mut child = spawn(flags | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| spawn(flags))?;
+    let mut msg = String::new();
+    if let Some(out) = child.stdout.take() {
+        io::BufReader::new(out).read_line(&mut msg)?;
+    }
+    match msg.trim() {
+        "ok" => Ok(()),
+        "" => Err(io::Error::other(format!(
+            "holder exited before reporting ready (see {})",
+            stderr_log.display()
+        ))),
+        other => Err(io::Error::other(other.to_owned())),
+    }
+}
+
+#[cfg(unix)]
 /// Spawn a new detached holder adopting an existing PTY master descriptor and child PID.
 pub fn spawn_adopted_holder_process(
     state_dir: &Path,
@@ -1434,6 +1695,7 @@ pub fn spawn_adopted_holder_process(
     Ok(id)
 }
 
+#[cfg(unix)]
 /// Request live handoff from an existing holder socket, returning `HolderReply::HandedOff`
 /// and the transferred PTY master descriptor.
 pub fn handoff_holder_socket(path: &Path) -> io::Result<(HolderReply, OwnedFd)> {

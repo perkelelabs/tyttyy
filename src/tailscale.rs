@@ -1,7 +1,10 @@
 //! Asks the Tailscale of this machine who an address of the tailnet is.
 
-use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::io::Write;
+use std::io::{self, Read};
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -11,6 +14,7 @@ use crate::json::Json;
 
 const WAIT: Duration = Duration::from_secs(5);
 const MAX_ANSWER: usize = 4 << 20;
+#[cfg(unix)]
 const SOCKETS: [&str; 3] = [
     "/run/tailscale/tailscaled.sock",
     "/var/run/tailscale/tailscaled.sock",
@@ -18,6 +22,7 @@ const SOCKETS: [&str; 3] = [
 ];
 
 pub struct Tailscale {
+    #[cfg_attr(windows, allow(dead_code))]
     socket: Option<PathBuf>,
 }
 
@@ -47,11 +52,21 @@ impl Tailscale {
         Ok(stream)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     fn connect(socket: &std::path::Path) -> io::Result<UnixStream> {
         UnixStream::connect(socket)
     }
 
+    /// Windows has no socket for others: the program of Tailscale answers.
+    #[cfg(windows)]
+    fn ask(&self, _path: &str, command: &[&str], deadline: Instant) -> io::Result<Json> {
+        let programs = std::env::var_os("ProgramFiles")
+            .ok_or_else(|| io::Error::other("ProgramFiles is not set"))?;
+        let program = PathBuf::from(programs).join(r"Tailscale\tailscale.exe");
+        ask_program(&program, command, deadline)
+    }
+
+    #[cfg(unix)]
     fn ask(&self, path: &str, _command: &[&str], deadline: Instant) -> io::Result<Json> {
         let socket = self
             .socket
@@ -115,9 +130,56 @@ fn left(deadline: Instant) -> io::Result<Duration> {
         .ok_or_else(|| io::ErrorKind::TimedOut.into())
 }
 
+#[cfg(windows)]
+fn ask_program(program: &std::path::Path, args: &[&str], deadline: Instant) -> io::Result<Json> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    let result = (|| {
+        let out = child.stdout.take().ok_or_else(invalid)?;
+        let (sender, answer) = mpsc::channel();
+        // A thread of its own, so that the deadline holds. It ends with the program.
+        std::thread::Builder::new().spawn(move || {
+            let mut bytes = Vec::new();
+            let read = out.take(MAX_ANSWER as u64 + 1).read_to_end(&mut bytes);
+            let _ = sender.send(read.map(|_| bytes));
+        })?;
+        let answer = answer
+            .recv_timeout(left(deadline)?)
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        if answer.len() > MAX_ANSWER {
+            return Err(invalid());
+        }
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            std::thread::sleep(left(deadline)?.min(Duration::from_millis(10)));
+        };
+        if !status.success() {
+            return Err(io::Error::other("Tailscale command failed"));
+        }
+        Json::parse(std::str::from_utf8(&answer).map_err(|_| invalid())?).ok_or_else(invalid)
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
 // Use a socket pair so the same size limit and absolute deadline apply to the
 // app and LocalAPI, even if a descendant inherits stdout. Never buffer stderr.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn ask_app(program: &str, args: &[&str], deadline: Instant) -> io::Result<Json> {
     use std::os::fd::OwnedFd;
     use std::process::{Command, Stdio};
@@ -152,6 +214,7 @@ fn ask_app(program: &str, args: &[&str], deadline: Instant) -> io::Result<Json> 
     result
 }
 
+#[cfg(unix)]
 fn read_answer(stream: &mut UnixStream, deadline: Instant) -> io::Result<Vec<u8>> {
     let mut answer = Vec::new();
     let mut buf = [0; 8192];
@@ -170,6 +233,7 @@ fn read_answer(stream: &mut UnixStream, deadline: Instant) -> io::Result<Vec<u8>
 }
 
 // HTTP/1.0 with connection close. Reject ambiguous framing, even for a valid JSON prefix.
+#[cfg(unix)]
 fn response(answer: &[u8]) -> io::Result<Json> {
     let text = std::str::from_utf8(answer).map_err(|_| invalid())?;
     let (head, body) = text.split_once("\r\n\r\n").ok_or_else(invalid)?;
@@ -300,7 +364,7 @@ fn device(whois: &Json, address: SocketAddr) -> io::Result<Device> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
