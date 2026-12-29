@@ -20,6 +20,7 @@ run_container() {
         -v pytty-ghostty-cache:/root/.cache/pytty \
         -v "$TARGET_VOLUME:/target" \
         -e CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-auto}" \
+        -e TYTTYY_OLD_BINARY \
         -w /src "$img" "$@"
 }
 

@@ -1,0 +1,25 @@
+# Recipes for the Windows host binary (`just windows <recipe>`). They cross-build with
+# cargo-xwin on macOS and Linux (docs/windows.md).
+
+# The same settings as in the justfile: a module does not inherit them.
+set shell := ["bash", "-euo", "pipefail", "-c"]
+set positional-arguments
+
+windows_target := "x86_64-pc-windows-msvc"
+
+# Cross-build tyttyy.exe (release) with cargo-xwin; needs Zig 0.16 and cargo-xwin
+build target=windows_target:
+    CARGO_TARGET_DIR=target/windows cargo xwin build --release --target "$1"
+
+# Type-check and lint the Windows host build with cargo-xwin
+clippy target=windows_target:
+    CARGO_TARGET_DIR=target/windows cargo xwin clippy --locked --all-targets --target "$1"
+
+# Build the Windows tests with cargo-xwin (does not execute them on Unix)
+test-build target=windows_target:
+    CARGO_TARGET_DIR=target/windows cargo xwin test --no-run --target "$1"
+
+# Install the Rust part of the Windows cross toolchain: the MSVC target and cargo-xwin
+setup target=windows_target:
+    rustup target add "$1"
+    cargo install --locked cargo-xwin

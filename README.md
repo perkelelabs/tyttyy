@@ -71,17 +71,35 @@ and clients check `minor` to enable optional capabilities. Breaking wire changes
 
 ## Building and testing
 
-All builds and tests run inside Podman using cached volumes:
+All build, test, lint and install tasks run through [just](https://github.com/casey/just).
+Run `just` with no arguments to list every recipe and platform module (`linux`, `macos`,
+`windows`). Linux recipes run inside Podman using cached volumes; macOS recipes build
+natively; Windows recipes cross-build with `cargo-xwin`.
 
-```sh
-./scripts/build.sh test
-./scripts/build.sh clippy
-./scripts/build.sh fmt --check
-./scripts/build.sh install
-```
+| Target | What it does |
+|---|---|
+| `just build` | Build the debug binary for this host |
+| `just release` | Build the release binary for this host |
+| `just test` | Run the test suite for this host |
+| `just lint` | Run all lint checks (`scripts`, `fmt`, `clippy`) |
+| `just clippy` | Run clippy with warnings as errors |
+| `just fmt` | Format Rust sources |
+| `just fmt-check` | List Rust files that formatting would change |
+| `just install` | Build release, install `tyttyy` for daily use, restart `tyttyy-listen` if active on Linux, and show status |
+| `just install-static` | Build and install the static `x86_64` musl binary on Linux |
+| `just check` | Show `HEAD`, installed binary and version, running holders, and listener state |
+| `just uninstall` | Remove the installed `tyttyy` binary (keeps config, state and running holders) |
+| `just listen-install` | Install and start the `tyttyy-listen` systemd user service on Linux |
+| `just listen-uninstall` | Remove the `tyttyy-listen` systemd user service on Linux |
+| `just linux static` | Build the static `x86_64` musl binary in Podman |
+| `just linux cargo` | Run any cargo subcommand in Podman |
+| `just windows` | Cross-build `tyttyy.exe` (release) with `cargo-xwin` |
+| `just windows clippy` | Type-check and lint the Windows host build with `cargo-xwin` |
+| `just windows setup` | Install the Rust MSVC target and `cargo-xwin` |
+| `just clean` | Remove local build artifacts |
 
 The tests of `tests/listen.rs` that need an older version take its binary from
-`TYTTYY_OLD_BINARY` and test nothing without it.
+`TYTTYY_OLD_BINARY` (passed to `just test`) and test nothing without it.
 
 ## Documentation
 
