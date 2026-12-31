@@ -21,6 +21,13 @@
 - Use conventional commits, because the release changelog is generated from them. Types: `feat`, `fix`, `docs`, `chore`. After the type, start with a capitalized verb in present tense (`feat: Remove X from Y`, `fix: Prevent X from doing Y`). Title at most 72 characters, body lines at most 80. A commit that changes only tests is `chore`. For a breaking change, use `feat!` or `fix!` and start the body with `BREAKING CHANGE: <what breaks and why>`
 - Keep the human who submits the change as the author of commits and pull requests. Do not add AI attribution (`Co-Authored-By: Claude`, "Generated with ...", or similar)
 
+## Writing style
+
+- Write all documentation, commit messages and plan files using ASD-STE100 Simplified Technical English
+- Do not use em dashes, en dashes or semicolons in prose
+- Use literal words and specific facts: no metaphors, inflated words ("robust", "leverage") or filler
+- Refer to a SHA, version, path or issue number, not to "the current head" or "the latest release"
+
 ## Architecture decision records
 
 `docs/adr/` records the decisions that later agents must know, with the reason for each. Read the ADRs before you change the architecture.
