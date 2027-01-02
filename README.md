@@ -32,6 +32,12 @@ On Windows the state directory is `%LOCALAPPDATA%\tyttyy`.
 
 Holder sockets live under `<state_dir>/sessions/<id>.sock`.
 
+A holder stays for 24 hours after its program ends, so that `tyttyy history` and `tyttyy wait` still
+work and a client still gets the exit status. `tyttyy forget <id-or-name>` ends it at once. While a
+client is attached, the holder stays longer. `TYTTYY_RETENTION_SECS` sets another time in seconds for
+the holders that start with this variable. On Windows, Task Manager shows such a holder as
+`tyttyy.exe`.
+
 ## CLI verbs
 
 Syntax: `tyttyy [HOST] <command> [args...]` (omitting `HOST` or passing `localhost` targets
