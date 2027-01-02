@@ -106,8 +106,14 @@ fn fake_tailscaled_with(
                 } else {
                     OWNER
                 };
+                // Tailscale before 1.100.0 names no users.
+                let users = if state.join("no-users").exists() {
+                    "null".to_owned()
+                } else {
+                    format!(r#"{{"42":{{"ID":42,"LoginName":"{owner}"}}}}"#)
+                };
                 format!(
-                    r#"{{"BackendState":"Running","Self":{{"UserID":42,"Tags":{own_tags}}},"User":{{"42":{{"ID":42,"LoginName":"{owner}"}}}}}}"#
+                    r#"{{"BackendState":"Running","Self":{{"UserID":42,"Tags":{own_tags},"TailscaleIPs":["100.64.0.5"]}},"User":{users}}}"#
                 )
             } else if ["1", "5"].contains(&last) {
                 if let Some(check) = on_whois.take() {
@@ -390,6 +396,16 @@ fn only_the_devices_of_the_owner_get_in() {
     let session = client.spawn("cat");
     assert!(matches!(client.call(ClientRequest::Sessions),
         ClientReply::Sessions(list) if list.len() == 1 && list[0].id == session));
+}
+
+#[test]
+fn a_status_without_users_is_sufficient() {
+    let dir = Dir::new();
+    std::fs::write(dir.0.join("no-users"), "").unwrap();
+    let listener = Listener::open(&dir.0);
+    let reply = listener.client().call(ClientRequest::Sessions);
+    assert!(matches!(reply, ClientReply::Sessions(_)), "{reply:?}");
+    assert!(is_refused(listener.device(2)));
 }
 
 #[test]

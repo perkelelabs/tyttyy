@@ -107,7 +107,7 @@ impl Tailscale {
             &["status", "--json", "--peers=false"],
             deadline,
         )?;
-        owner(&status)
+        owner(&status, |own| self.who_is(own, deadline))
     }
 
     /// The addresses of this device in the tailnet.
@@ -321,7 +321,11 @@ pub fn valid_login(name: &str) -> bool {
         && !name.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-fn owner(status: &Json) -> io::Result<Option<(u64, String)>> {
+/// `who_is` is asked for an address of this device when the status names no users.
+fn owner(
+    status: &Json,
+    who_is: impl FnOnce(SocketAddr) -> io::Result<Device>,
+) -> io::Result<Option<(u64, String)>> {
     if status.get("BackendState").and_then(Json::text) != Some("Running") {
         return Err(io::Error::other("tailscaled is not connected"));
     }
@@ -330,14 +334,30 @@ fn owner(status: &Json) -> io::Result<Option<(u64, String)>> {
         return Ok(None);
     }
     let id = user_id(own, "UserID")?;
-    let user = status
-        .get("User")
-        .and_then(|users| users.get(&id.to_string()))
-        .ok_or_else(invalid)?;
-    Ok(Some((id, login(user, id)?)))
+    let login = match status.get("User") {
+        // Tailscale before 1.100.0 leaves the users out together with the peers.
+        None => login_of_address(status, id, who_is)?,
+        Some(Json::Plain(v)) if v == "null" => login_of_address(status, id, who_is)?,
+        Some(users) => login(users.get(&id.to_string()).ok_or_else(invalid)?, id)?,
+    };
+    Ok(Some((id, login)))
 }
 
-#[cfg(windows)]
+/// The login of this device from a whois, which must name the user `id` of the status.
+fn login_of_address(
+    status: &Json,
+    id: u64,
+    who_is: impl FnOnce(SocketAddr) -> io::Result<Device>,
+) -> io::Result<String> {
+    let own = addresses(status)?[0];
+    let device = who_is(SocketAddr::new(own, 0))?;
+    if device.user_id != id {
+        return Err(invalid());
+    }
+    device.login.ok_or_else(invalid)
+}
+
+/// Never empty.
 fn addresses(status: &Json) -> io::Result<Vec<std::net::IpAddr>> {
     let Some(Json::List(list)) = status.get("Self").and_then(|own| own.get("TailscaleIPs")) else {
         return Err(invalid());
@@ -441,6 +461,7 @@ mod tests {
     #[test]
     fn owner_must_be_live_and_consistent() {
         let status = r#"{"BackendState":"Running","Self":{"UserID":42,"Tags":null},"User":{"42":{"ID":42,"LoginName":"me"}}}"#;
+        let owner = |status: &Json| owner(status, |_| panic!("the status has the user"));
         assert_eq!(
             owner(&Json::parse(status).unwrap()).unwrap(),
             Some((42, "me".to_owned()))
@@ -453,9 +474,60 @@ mod tests {
             status.replace("42", "0"),
             status.replace("\"ID\":42", "\"ID\":1"),
             status.replace("\"me\"", "\" \""),
+            status.replace("{\"42\"", "{\"7\""),
+            status.replace("{\"42\":{\"ID\":42,\"LoginName\":\"me\"}}", "{}"),
         ] {
             assert!(owner(&Json::parse(&bad).unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn a_status_without_users_needs_a_whois_of_the_same_user() {
+        let status = r#"{"BackendState":"Running","Self":{"UserID":42,"Tags":null,"TailscaleIPs":["100.64.0.9","fd7a::9"]},"User":null}"#;
+        let who = r#"{"Node":{"StableID":"n9CNTRL","Name":"own.tail.","Addresses":["100.64.0.9/32","fd7a::9/128"],"User":42,"Tags":null},"UserProfile":{"ID":42,"LoginName":"me"}}"#;
+        let ask = |status: &str, who: &str| {
+            owner(&Json::parse(status).unwrap(), |own| {
+                assert_eq!(own.ip().to_string(), "100.64.0.9");
+                device(&Json::parse(who).unwrap(), own)
+            })
+        };
+        let me = Some((42, "me".to_owned()));
+        assert_eq!(ask(status, who).unwrap(), me);
+        assert_eq!(ask(&status.replace(",\"User\":null", ""), who).unwrap(), me);
+        for bad in [
+            // Another user, in the two places and in one.
+            who.replace("42", "7"),
+            who.replace("\"ID\":42", "\"ID\":7"),
+            who.replace("\"User\":42", "\"User\":7"),
+            // No login.
+            who.replace(",\"LoginName\":\"me\"", ""),
+            who.replace("\"me\"", "\"\""),
+            who.replace("\"me\"", "\"tagged-devices\""),
+            who.replace("\"UserProfile\"", "\"Other\""),
+            // Tags, which the status does not have.
+            who.replace("null", "[\"tag:server\"]"),
+            // Another device.
+            who.replace("100.64.0.9", "100.64.0.8"),
+        ] {
+            assert!(ask(status, &bad).is_err(), "{bad}");
+        }
+        for bad in [
+            status.replace("[\"100.64.0.9\",\"fd7a::9\"]", "[]"),
+            status.replace("\"100.64.0.9\",", "\"\","),
+            status.replace("TailscaleIPs", "Other"),
+            status.replace("\"User\":null", "\"User\":{}"),
+            status.replace("\"User\":null", "\"User\":false"),
+        ] {
+            assert!(ask(&bad, who).is_err(), "{bad}");
+        }
+        assert!(
+            owner(&Json::parse(status).unwrap(), |_| Err(invalid())).is_err(),
+            "a whois that fails"
+        );
+        // A device with tags has no user, and nobody asks for one.
+        let tagged = status.replace("\"Tags\":null", "\"Tags\":[\"tag:server\"]");
+        let asked = owner(&Json::parse(&tagged).unwrap(), |_| panic!("asked"));
+        assert_eq!(asked.unwrap(), None);
     }
 
     #[test]

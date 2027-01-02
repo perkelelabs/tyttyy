@@ -62,13 +62,15 @@ in `/proc/self/net/tcp` and rejects the kernel's overflow UID. Protect the socke
 and do not forward the listener through another local proxy.
 
 On macOS, if no socket is configured or found, the listener runs the program in
-`/Applications/Tailscale.app` for `whois` and `status`. Both calls share the 5 second
-deadline, including process exit. Each answer is limited to 4 MiB. The listener checks
+`/Applications/Tailscale.app` for `whois` and `status`. All calls of a check share the
+5 second deadline, including process exit. Each answer is limited to 4 MiB. The listener checks
 the header, device, owner, list and connection state on both platforms.
 
 The listener checks the local Tailscale account again for each connection. A change of
 account or a switch to or from a tagged host requires a restart. For an untagged host
-both user ID and login must match. The address must be in the peer's own host addresses.
+both user ID and login must match. Tailscale before 1.100.0 does not give the login in
+`status` without peers. The listener then asks `whois` for the first address of this device,
+and refuses an answer with a different user ID. The address must be in the peer's own host addresses.
 LocalAPI replies must use HTTP/1.0 or HTTP/1.1 with connection close, at most 4 MiB,
 and unambiguous UTF-8 JSON. The header body limit is 1024 bytes.
 
