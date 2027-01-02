@@ -1191,6 +1191,7 @@ fn cmd_wait(host: Option<&str>, opts: RemoteOpts, args: Vec<String>) -> Result<(
                 Some(ClientReply::Event(SessionEvent::StatusChanged {
                     session,
                     status: Some(ref st),
+                    ..
                 })) if session == sid && st.state.as_str() == desired => {
                     return Ok(());
                 }
@@ -1747,13 +1748,17 @@ fn sessions_to_json(sessions: &[SessionSummary]) -> String {
             .as_ref()
             .map(|r| json_escape(r.state.as_str()))
             .unwrap_or_else(|| "null".into());
+        let status_time = match s.status_unix_ms {
+            0 => "null".to_owned(),
+            time => time.to_string(),
+        };
         let state = match s.state {
             SessionLifecycle::Running => "\"running\"".to_owned(),
             SessionLifecycle::Exited(_) => "\"exited\"".to_owned(),
         };
         let cmd: Vec<String> = s.command.iter().map(|c| json_escape(c)).collect();
         out.push_str(&format!(
-            "{{\"id\":{},\"name\":{name},\"command\":[{}],\"cwd\":{cwd},\"rows\":{},\"cols\":{},\"state\":{state},\"has_writer\":{},\"viewer_count\":{},\"status\":{status},\"offset\":{},\"title\":{},\"foreground_process\":{fg},\"echo_enabled\":{}}}",
+            "{{\"id\":{},\"name\":{name},\"command\":[{}],\"cwd\":{cwd},\"rows\":{},\"cols\":{},\"state\":{state},\"has_writer\":{},\"viewer_count\":{},\"status\":{status},\"status_unix_ms\":{status_time},\"offset\":{},\"title\":{},\"foreground_process\":{fg},\"echo_enabled\":{}}}",
             json_escape(&s.id),
             cmd.join(","),
             s.size.rows,

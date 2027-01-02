@@ -12,7 +12,8 @@ use libghostty_vt::fmt::{Format, Formatter, FormatterOptions};
 use libghostty_vt::screen::Screen;
 
 use crate::osc::{
-    Osc7501Sniffer, PROGRAM_STATUS_REPLY, ProgramStatusReport, ProgramStatusSequence,
+    BlockedKind, Osc7501Sniffer, PROGRAM_STATUS_REPLY, ProgramState, ProgramStatusReport,
+    ProgramStatusSequence,
 };
 use crate::proto::PtySize;
 
@@ -30,6 +31,16 @@ pub struct FeedOutcome {
     pub status: Option<ProgramStatusReport>,
 }
 
+/// A state and what it needs from the user.
+type Work = (ProgramState, Option<BlockedKind>);
+
+fn work(report: &ProgramStatusReport) -> Work {
+    match report.state {
+        ProgramState::Clear => (ProgramState::Idle, None),
+        state => (state, report.kind),
+    }
+}
+
 /// Headless VT state owned by one holder session.
 ///
 /// `Send` is safe because all `Rc` callback handles stay strictly inside this struct,
@@ -38,6 +49,10 @@ pub struct HolderVt {
     effects: Rc<RefCell<Effects>>,
     sniffer: Osc7501Sniffer,
     last_status: Option<ProgramStatusReport>,
+    /// See [`crate::proto::SessionSummary::status_unix_ms`].
+    status_unix_ms: u64,
+    /// The last report without an `id`: what the program itself does.
+    main_work: Work,
     term: Terminal<'static, 'static>,
 }
 
@@ -85,6 +100,8 @@ impl HolderVt {
             effects,
             sniffer: Osc7501Sniffer::new(),
             last_status: None,
+            status_unix_ms: 0,
+            main_work: (ProgramState::Idle, None),
             term,
         })
     }
@@ -125,7 +142,8 @@ impl HolderVt {
     /// Apply a status report directly (for example from `tyttyy report`).
     /// Returns `true` if the stored status changed.
     pub fn apply_status(&mut self, report: ProgramStatusReport) -> bool {
-        let next = if matches!(report.state, crate::osc::ProgramState::Clear) {
+        let (id, work) = (report.id.clone(), work(&report));
+        let next = if matches!(report.state, ProgramState::Clear) {
             None
         } else {
             Some(report)
@@ -133,8 +151,34 @@ impl HolderVt {
         if self.last_status == next {
             return false;
         }
+        if self.begins_or_ends_work(id, work) {
+            self.status_unix_ms = crate::paths::now_unix_ms();
+        }
         self.last_status = next;
         true
+    }
+
+    /// Whether `next` begins or ends work, or begins to need the user. When the user sees a
+    /// result, a client reports `idle` or `clear` in its place: that is no work, so the
+    /// result keeps the time of its end. Work in the background, which has an `id`, counts
+    /// only when it needs the user.
+    fn begins_or_ends_work(&mut self, id: Option<String>, next: Work) -> bool {
+        if id.is_some() {
+            let last = self.last_status.as_ref().filter(|last| last.id == id);
+            return next.0 == ProgramState::Blocked && last.map(work) != Some(next);
+        }
+        let last = std::mem::replace(&mut self.main_work, next);
+        last != next && (next.0 != ProgramState::Idle || last.0 == ProgramState::Working)
+    }
+
+    pub fn status_unix_ms(&self) -> u64 {
+        self.status_unix_ms
+    }
+
+    /// The status came with a session that this holder took over, which does not say when
+    /// its work began or ended.
+    pub fn forget_status_time(&mut self) {
+        self.status_unix_ms = 0;
     }
 
     pub fn resize(&mut self, size: PtySize) {
@@ -263,7 +307,6 @@ impl HolderVt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::osc::ProgramState;
 
     #[test]
     fn snapshot_roundtrips_primary_state_and_metadata() {
@@ -323,6 +366,42 @@ mod tests {
             !dst_plain.contains("primary text"),
             "dst_plain={dst_plain:?}"
         );
+    }
+
+    #[test]
+    fn the_status_time_follows_the_work_and_not_the_looks_of_the_user() {
+        let mut vt = HolderVt::new(PtySize::default()).unwrap();
+        // Whether `report` sets a new time.
+        let mut sets = |report: &str| {
+            vt.status_unix_ms = 1;
+            assert!(
+                vt.feed(format!("\x1b]7501;{report}\x1b\\").as_bytes())
+                    .status_changed,
+                "{report}"
+            );
+            vt.status_unix_ms() != 1
+        };
+        assert!(!sets("state=idle"), "nothing worked yet");
+        assert!(sets("state=working:progress=1"));
+        assert!(!sets("state=working:progress=2"));
+        assert!(sets("state=blocked:kind=permission"));
+        assert!(sets("state=blocked:kind=question"));
+        assert!(sets("state=working"));
+        assert!(sets("state=done"));
+        assert!(!sets("state=idle"), "the user saw the result");
+        assert!(sets("state=working"));
+        assert!(sets("state=idle"), "stopped");
+        assert!(sets("state=error"));
+        assert!(!sets("state=clear"));
+        assert!(sets("state=working"));
+        assert!(sets("state=clear"));
+
+        assert!(sets("state=working"));
+        assert!(!sets("state=working:id=task"));
+        assert!(sets("state=blocked:id=task:kind=question"));
+        assert!(!sets("state=done:id=task"));
+        assert!(!sets("state=working"), "the program worked all the time");
+        assert!(sets("state=done"));
     }
 
     #[test]

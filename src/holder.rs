@@ -229,6 +229,7 @@ impl HolderShared {
             has_writer: !attached.writers.is_empty(),
             viewer_count: attached.viewers.len() as u32,
             status: inner.vt.status().cloned(),
+            status_unix_ms: inner.vt.status_unix_ms(),
             offset: inner.ring.end_offset(),
             title: inner.vt.title(),
             foreground_process: inner.foreground_process.clone(),
@@ -479,6 +480,7 @@ fn start_session(
     let mut ring = OutputRing::new(paths::ring_bytes());
     if !started.seed.is_empty() {
         let _ = vt.feed(&started.seed);
+        vt.forget_status_time();
         ring.push(&started.seed);
     }
 
@@ -573,6 +575,7 @@ fn on_output(shared: &HolderShared, chunk: &[u8]) {
                 SessionEvent::StatusChanged {
                     session: shared.id.clone(),
                     status: outcome.status,
+                    status_unix_ms: inner.vt.status_unix_ms(),
                 },
             );
         }
@@ -1141,6 +1144,7 @@ fn handle_holder_request(
                     SessionEvent::StatusChanged {
                         session: shared.id.clone(),
                         status,
+                        status_unix_ms: inner.vt.status_unix_ms(),
                     },
                 );
             }

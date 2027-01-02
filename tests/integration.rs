@@ -597,11 +597,14 @@ fn status_events_and_wait_cli() {
         if let Ok(Some((
             0,
             ClientReply::Event(SessionEvent::StatusChanged {
-                status: Some(st), ..
+                status: Some(st),
+                status_unix_ms,
+                ..
             }),
         ))) = srv.client.recv()
             && st.state == ProgramState::Done
         {
+            assert_ne!(status_unix_ms, 0, "the event has the time of the result");
             saw_done = true;
         }
     }

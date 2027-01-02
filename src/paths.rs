@@ -278,6 +278,7 @@ mod tests {
             size: PtySize::default(),
             tags: vec![],
             created_unix_ms: 0,
+            status_unix_ms: 0,
             state: SessionLifecycle::Running,
             has_writer: false,
             viewer_count: 0,

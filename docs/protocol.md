@@ -15,7 +15,7 @@ Maximum frame payload is `64 MiB`.
 ## Versioning and forward compatibility
 
 - Connections start with `Hello { major: u16, minor: u16 }`.
-- Current version: `major = 1`, `minor = 7`.
+- Current version: `major = 1`, `minor = 8`.
 - Mismatched major version is rejected with `Failed`.
 - Within a major version:
   - Unknown request tags return `Failed("unknown request")`.
@@ -34,6 +34,7 @@ Maximum frame payload is `64 MiB`.
 | `1.5` | `AgentLog` and `ReadLog` (client tags 28 and 29, reply 22): the log that a coding agent writes of its conversation. The holder protocol did not change |
 | `1.6` | Kept for client tag 30, which is not finished |
 | `1.7` | `Control` (client tag 31, reply 23): one line for the control socket of the program in a session. The holder protocol did not change |
+| `1.8` | Trailing `status_unix_ms: u64` on the messages that carry a `SessionSummary` or a `StatusChanged` event |
 
 A holder says the version of the program that started it. A front must work with each older holder
 of the same major version, because an update leaves the running holders as they are.
@@ -142,6 +143,23 @@ Replies and unsolicited messages (front -> client):
 | 113 | `Ping` | yes | (empty) |
 
 `SessionSummary` never contains `env`.
+
+### Time of the status
+
+`status_unix_ms` (1.8) is the Unix time in ms at which the work of a program last began, ended or began to
+need the user. The holder sets it, so all clients get the same order of the agents by time, also for work that
+ended while no client was connected.
+
+- A change to `working`, `blocked`, `done` or `error`, or to another `kind`, sets the time. `idle` and `clear`
+  set it only after `working`. A client reports `idle` or `clear` for a result that the user saw, and that
+  keeps the time of the result. A change of only `progress`, `title` or `msg` does not set the time.
+- A report with an `id` is of work in the background. It sets the time only when it changes to `blocked`.
+- It comes after the last field of `Info`, `Spawned`, and the events `Created` and `StatusChanged`. In
+  `Sessions` it comes after the last summary: one `u64` for each session, in the order of the list.
+- 0 means not known: the holder is older than 1.8, no program reported work, or the session was adopted and
+  its program did not report work since then. The client then measures the time itself.
+- `tyttyy list --json` has it as `status_unix_ms`, `null` when it is not known.
+- The time is from the clock of the machine of the session.
 
 ## Input and answers
 
