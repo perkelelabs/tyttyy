@@ -8,11 +8,36 @@ another machine.
 
 ## Build and install
 
-With Rust (MSVC), Zig and the Visual Studio build tools:
+In WSL on the same machine, with Zig 0.16 and the tools of `just windows setup`:
+
+```sh
+just windows install
+```
+
+It installs `%USERPROFILE%\.local\bin\tyttyy.exe`. Set `TYTTYY_WINDOWS_INSTALL_DIR` to a path
+of WSL, such as `/mnt/c/tools`, for another folder. Programs that run continue with the old
+version, which stays as `tyttyy.exe.old.*` until a later install can delete it. In WSL,
+`just install` installs the Linux version in WSL itself.
+
+`just windows check` shows what is installed and runs. `just windows uninstall` removes the
+program.
+
+In Windows, with Rust (MSVC), Zig and the Visual Studio build tools:
 
 ```powershell
 cargo build --release
 copy target\release\tyttyy.exe $env:USERPROFILE\.local\bin\
+```
+
+## Use from pytty on the same machine
+
+`pytty` on Windows does not start `tyttyy` for its own tabs. Add the machine as a host in
+`%APPDATA%\pytty\config.toml`, with the full path of the program:
+
+```toml
+[[hosts]]
+name = "windows"
+transport = ['C:\Users\me\.local\bin\tyttyy.exe', "serve"]
 ```
 
 ## Listen

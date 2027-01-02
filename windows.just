@@ -19,6 +19,22 @@ clippy target=windows_target:
 test-build target=windows_target:
     CARGO_TARGET_DIR=target/windows cargo xwin test --no-run --target "$1"
 
+# Build tyttyy.exe in WSL, install it in Windows to %USERPROFILE%\.local\bin, and check
+[linux]
+install target=windows_target: (build target)
+    scripts/windows.sh install "$1"
+    scripts/windows.sh check
+
+# Show in WSL HEAD, the installed tyttyy.exe and version, running holders and listeners
+[linux]
+check:
+    scripts/windows.sh check
+
+# Remove in WSL the installed tyttyy.exe (keeps config, state and running holders)
+[linux]
+uninstall:
+    scripts/windows.sh uninstall
+
 # Install the Rust part of the Windows cross toolchain: the MSVC target and cargo-xwin
 setup target=windows_target:
     rustup target add "$1"

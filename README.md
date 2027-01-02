@@ -86,6 +86,9 @@ natively; Windows recipes cross-build with `cargo-xwin`.
 | `just fmt` | Format Rust sources |
 | `just fmt-check` | List Rust files that formatting would change |
 | `just install` | Build release, install `tyttyy` for daily use, restart `tyttyy-listen` if active on Linux, and show status |
+| `just linux install` | The same as `just install` on Linux |
+| `just macos install` | The same as `just install` on macOS |
+| `just windows install` | In WSL: cross-build `tyttyy.exe`, install it in Windows, and show status |
 | `just install-static` | Build and install the static `x86_64` musl binary on Linux |
 | `just check` | Show `HEAD`, installed binary and version, running holders, and listener state |
 | `just uninstall` | Remove the installed `tyttyy` binary (keeps config, state and running holders) |
@@ -95,6 +98,8 @@ natively; Windows recipes cross-build with `cargo-xwin`.
 | `just linux cargo` | Run any cargo subcommand in Podman |
 | `just windows` | Cross-build `tyttyy.exe` (release) with `cargo-xwin` |
 | `just windows clippy` | Type-check and lint the Windows host build with `cargo-xwin` |
+| `just windows check` | In WSL: show `HEAD`, the installed `tyttyy.exe`, running holders and listeners in Windows |
+| `just windows uninstall` | In WSL: remove the installed `tyttyy.exe` (keeps config, state and running holders) |
 | `just windows setup` | Install the Rust MSVC target and `cargo-xwin` |
 | `just clean` | Remove local build artifacts |
 
