@@ -49,8 +49,9 @@ These are settled. Each one that is hard to reverse needs an ADR (see "ADRs to w
 12. **No user management.** Locally the Unix user is the boundary (socket 0600 in a 0700
     directory, peer check). Remotely access to tyttyy is exactly ssh access to the
     machine. Tailnet ACLs limit who reaches what.
-13. **Platforms.** Linux and macOS in v0. Windows is a later phase. Graphical programs
-    are out of scope.
+13. **Platforms.** Linux and macOS. Windows can host sessions (`serve` and `listen`), but
+    the other commands do not run there yet ([docs/windows.md](docs/windows.md)).
+    Graphical programs are out of scope.
 
 ## Parts
 
