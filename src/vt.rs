@@ -10,6 +10,8 @@ use libghostty_vt::Terminal;
 use libghostty_vt::alloc::Allocator;
 use libghostty_vt::fmt::{Format, Formatter, FormatterOptions};
 use libghostty_vt::screen::Screen;
+#[cfg(any(windows, test))]
+use libghostty_vt::terminal::Mode;
 
 use crate::osc::{
     Osc7501Sniffer, PROGRAM_STATUS_REPLY, ProgramStatusReport, ProgramStatusSequence,
@@ -87,6 +89,16 @@ impl HolderVt {
             last_status: None,
             term,
         })
+    }
+
+    /// Counts the width of a grapheme cluster, not of each code point, until a program changes
+    /// mode 2027. It is the default of the screen, so a snapshot does not carry it.
+    #[cfg(any(windows, test))]
+    pub fn use_grapheme_widths(&mut self) -> Result<(), String> {
+        self.term
+            .set_default_mode(Mode::GRAPHEME_CLUSTER, true)
+            .map_err(|e| format!("vt grapheme widths: {e}"))?;
+        Ok(())
     }
 
     /// Feed raw PTY output bytes into the sniffer and VT engine.
@@ -323,6 +335,27 @@ mod tests {
             !dst_plain.contains("primary text"),
             "dst_plain={dst_plain:?}"
         );
+    }
+
+    #[test]
+    fn grapheme_widths_stay_out_of_the_snapshot() {
+        let text = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}".as_bytes();
+        let mut vt = HolderVt::new(PtySize::default()).unwrap();
+        vt.feed(text);
+        assert_eq!(vt.cursor_pos(), (6, 0));
+
+        let mut vt = HolderVt::new(PtySize::default()).unwrap();
+        vt.use_grapheme_widths().unwrap();
+        // A full reset keeps the default.
+        vt.feed(b"\x1bc");
+        vt.feed(text);
+        assert_eq!(vt.cursor_pos(), (2, 0));
+        let snapshot = vt.snapshot_vt();
+        assert!(memchr::memmem::find(&snapshot, b"2027").is_none());
+        // The cursor is right also in a client that counts code points.
+        let mut client = HolderVt::new(PtySize::default()).unwrap();
+        client.feed(&snapshot);
+        assert_eq!(client.cursor_pos(), (2, 0));
     }
 
     #[test]

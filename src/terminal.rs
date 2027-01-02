@@ -136,6 +136,8 @@ mod windows {
         input: Mutex<File>,
         process: Process,
         events: SyncSender<Event>,
+        /// See [`Console::is_package`].
+        pub package: bool,
     }
 
     impl Terminal {
@@ -165,6 +167,7 @@ mod windows {
             })?;
             Ok((
                 Self {
+                    package: spawned.console.is_package(),
                     console: Mutex::new(Some(spawned.console)),
                     input: Mutex::new(spawned.input),
                     process: spawned.process,

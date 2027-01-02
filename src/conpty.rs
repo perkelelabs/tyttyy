@@ -2,6 +2,9 @@
 //!
 //! The base is the backend of pytty (`crates/pytty-pty/src/conpty.rs`), cut to what a holder
 //! needs. Batch files are refused: cmd.exe would read their arguments as commands.
+//!
+//! The console comes from the package of Microsoft in `tyttyy-conpty\\<version>` next to this
+//! program, and without it from Windows (ADR 0006).
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString, c_void};
@@ -12,9 +15,12 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
@@ -24,8 +30,103 @@ use windows_sys::Win32::System::Threading::{
     TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
+/// The version and the SHA-256 of the package, which `scripts/fetch-conpty.sh` reads too.
+const PACKAGE: &str = include_str!("../third_party/conpty/package");
+
+/// `PSEUDOCONSOLE_GLYPH_WIDTH_GRAPHEMES` of microsoft/terminal: widths are those of grapheme
+/// clusters. Older versions of Windows gave this bit another meaning.
+const GRAPHEME_WIDTHS: u32 = 0x8;
+
+type CreateFn = unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> i32;
+type ResizeFn = unsafe extern "system" fn(HPCON, COORD) -> i32;
+type CloseFn = unsafe extern "system" fn(HPCON);
+
+/// One source of pseudo consoles. A console works only with the functions that made it.
+#[derive(Clone, Copy)]
+struct Api {
+    create: CreateFn,
+    resize: ResizeFn,
+    close: CloseFn,
+    flags: u32,
+}
+
+const WINDOWS: Api = Api {
+    create: CreatePseudoConsole,
+    resize: ResizePseudoConsole,
+    close: ClosePseudoConsole,
+    flags: 0,
+};
+
+/// The version of the package that this program was built for. It uses no other one.
+fn package_version() -> &'static str {
+    PACKAGE
+        .lines()
+        .find_map(|line| line.strip_prefix("version="))
+        .expect("third_party/conpty/package has a version")
+}
+
+/// Loads the package from the folder next to this program.
+fn load_package() -> io::Result<Api> {
+    let exe = crate::paths::own_exe()?;
+    let folder = exe.with_file_name("tyttyy-conpty").join(package_version());
+    let dll = folder.join("conpty.dll");
+    // Without OpenConsole.exe the DLL loads, and then uses another console host.
+    for file in [&dll, &folder.join("OpenConsole.exe")] {
+        if !file.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} is not there", file.display()),
+            ));
+        }
+    }
+    let name: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
+    // The flags keep the working directory and `PATH` out of the search for other DLLs.
+    // SAFETY: an absolute path that ends with NUL.
+    let module = unsafe {
+        LoadLibraryExW(
+            name.as_ptr(),
+            ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    if module.is_null() {
+        let err = io::Error::last_os_error();
+        return Err(io::Error::new(
+            err.kind(),
+            format!("{}: {err}", dll.display()),
+        ));
+    }
+    // SAFETY: the module is open, and stays open when it has all the functions. They have
+    // these types in `conpty-static.h` of microsoft/terminal.
+    let api = unsafe {
+        let create = GetProcAddress(module, c"ConptyCreatePseudoConsole".as_ptr().cast());
+        let resize = GetProcAddress(module, c"ConptyResizePseudoConsole".as_ptr().cast());
+        let close = GetProcAddress(module, c"ConptyClosePseudoConsole".as_ptr().cast());
+        match (create, resize, close) {
+            (Some(create), Some(resize), Some(close)) => Some(Api {
+                create: std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateFn>(
+                    create,
+                ),
+                resize: std::mem::transmute::<unsafe extern "system" fn() -> isize, ResizeFn>(
+                    resize,
+                ),
+                close: std::mem::transmute::<unsafe extern "system" fn() -> isize, CloseFn>(close),
+                flags: GRAPHEME_WIDTHS,
+            }),
+            _ => {
+                FreeLibrary(module);
+                None
+            }
+        }
+    };
+    api.ok_or_else(|| io::Error::other(format!("{} has other functions", dll.display())))
+}
+
 /// The pseudo console. Closing it ends the programs in it and then the output.
-pub struct Console(HPCON);
+pub struct Console {
+    handle: HPCON,
+    api: Api,
+}
 
 // SAFETY: an HPCON is an opaque handle that each thread may use.
 unsafe impl Send for Console {}
@@ -33,9 +134,33 @@ unsafe impl Send for Console {}
 unsafe impl Sync for Console {}
 
 impl Console {
+    /// The console of the package, or that of Windows when the package does not work.
+    fn open(size: COORD, input: HANDLE, output: HANDLE) -> io::Result<Self> {
+        load_package()
+            .and_then(|api| Self::create(api, size, input, output))
+            .or_else(|err| {
+                // In a holder this goes to `holder.log`.
+                eprintln!("tyttyy: uses the ConPTY of Windows: {err}");
+                Self::create(WINDOWS, size, input, output)
+            })
+    }
+
+    fn create(api: Api, size: COORD, input: HANDLE, output: HANDLE) -> io::Result<Self> {
+        let mut handle: HPCON = 0;
+        // SAFETY: valid pipe handles and out pointer.
+        check_hresult(unsafe { (api.create)(size, input, output, api.flags, &mut handle) })?;
+        Ok(Self { handle, api })
+    }
+
+    /// Whether this is the console of the package. It counts the width of a grapheme cluster, not
+    /// of each code point.
+    pub fn is_package(&self) -> bool {
+        self.api.flags & GRAPHEME_WIDTHS != 0
+    }
+
     pub fn resize(&self, rows: u16, cols: u16) -> io::Result<()> {
         // SAFETY: the handle is open as long as `self` lives.
-        check_hresult(unsafe { ResizePseudoConsole(self.0, coord(rows, cols)) })
+        check_hresult(unsafe { (self.api.resize)(self.handle, coord(rows, cols)) })
     }
 }
 
@@ -44,7 +169,7 @@ impl Drop for Console {
     /// meanwhile: never drop this on the thread that reads.
     fn drop(&mut self) {
         // SAFETY: the handle is closed exactly once.
-        unsafe { ClosePseudoConsole(self.0) };
+        unsafe { (self.api.close)(self.handle) };
     }
 }
 
@@ -128,22 +253,15 @@ pub fn spawn(
 
     let (input_read, input_write) = pipe()?;
     let (output_read, output_write) = pipe()?;
-    let mut hpcon: HPCON = 0;
-    // SAFETY: valid pipe handles and out pointer.
-    check_hresult(unsafe {
-        CreatePseudoConsole(
-            coord(rows, cols),
-            input_read.as_raw_handle(),
-            output_write.as_raw_handle(),
-            0,
-            &mut hpcon,
-        )
-    })?;
-    let console = Console(hpcon);
+    let console = Console::open(
+        coord(rows, cols),
+        input_read.as_raw_handle(),
+        output_write.as_raw_handle(),
+    )?;
     // The console holds its own duplicates of these ends.
     drop((input_read, output_write));
 
-    let process = start(&mut line, &environment, cwd.as_deref(), hpcon)?;
+    let process = start(&mut line, &environment, cwd.as_deref(), console.handle)?;
     Ok(Spawned {
         console,
         process,

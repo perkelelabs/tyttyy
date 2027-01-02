@@ -1,6 +1,9 @@
 //! `tyttyy serve` as pytty uses it: a session goes on when its `serve` ends.
 #![cfg(windows)]
 
+#[allow(dead_code)]
+mod windows_client;
+
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -9,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use tyttyy::front::FrontClient;
 use tyttyy::proto::{ClientReply, ClientRequest, PROTOCOL_MAJOR, PROTOCOL_MINOR, PtySize, Role};
+use windows_client::tyttyy_exe;
 
 struct Serve {
     child: Child,
@@ -18,7 +22,7 @@ struct Serve {
 
 impl Serve {
     fn start(state: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tyttyy"))
+        let mut child = Command::new(tyttyy_exe())
             .arg("serve")
             .env("TYTTYY_STATE_DIR", state)
             .stdin(Stdio::piped())

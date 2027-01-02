@@ -359,6 +359,13 @@ impl SessionStateMachine {
         true
     }
 
+    /// As [`Self::forget`], for a program that has ended while its last output is still on the
+    /// way: the holder may exit as soon as it records the exit.
+    #[cfg(windows)]
+    pub fn forget_at_exit(&mut self) {
+        self.forgotten = true;
+    }
+
     /// Whether the holder process may exit now.
     pub fn should_exit(&self, now: Instant, retention: Duration) -> bool {
         if matches!(self.lifecycle, SessionLifecycle::Running) || self.has_clients() {

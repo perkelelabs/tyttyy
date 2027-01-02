@@ -104,8 +104,9 @@ natively; Windows recipes cross-build with `cargo-xwin`.
 | `just linux cargo` | Run any cargo subcommand in Podman |
 | `just windows` | Cross-build `tyttyy.exe` (release) with `cargo-xwin` |
 | `just windows clippy` | Type-check and lint the Windows host build with `cargo-xwin` |
+| `just windows test` | In WSL: build the Windows tests and run them in Windows |
 | `just windows check` | In WSL: show `HEAD`, the installed `tyttyy.exe`, running holders and listeners in Windows |
-| `just windows uninstall` | In WSL: remove the installed `tyttyy.exe` (keeps config, state and running holders) |
+| `just windows uninstall` | In WSL: remove the installed `tyttyy.exe` and its ConPTY (keeps config, state and running holders) |
 | `just windows setup` | Install the Rust MSVC target and `cargo-xwin` |
 | `just clean` | Remove local build artifacts |
 
@@ -123,3 +124,6 @@ The tests of `tests/listen.rs` that need an older version take its binary from
 ## License
 
 GPL-2.0-or-later. See [LICENSE](LICENSE).
+
+On Windows, `tyttyy.exe` comes with `conpty.dll` and `OpenConsole.exe` of Microsoft Corporation, which
+have the [MIT license](third_party/conpty/LICENSE.txt).

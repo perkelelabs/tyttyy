@@ -481,6 +481,11 @@ fn start_session(
     let init_size = cfg.size;
 
     let mut vt = HolderVt::new(init_size).map_err(io::Error::other)?;
+    // The cursor of the console and that of a snapshot must be at the same place.
+    #[cfg(windows)]
+    if started.term.package {
+        vt.use_grapheme_widths().map_err(io::Error::other)?;
+    }
     let mut ring = OutputRing::new(paths::ring_bytes());
     if !started.seed.is_empty() {
         let _ = vt.feed(&started.seed);
@@ -608,6 +613,13 @@ fn on_output(shared: &HolderShared, chunk: &[u8]) {
     }
 }
 
+/// How long the console of the package is silent after the end of its program before the
+/// output counts as complete. OpenConsole.exe keeps the pipe open for most of a second more. All
+/// that the program wrote is in the pipe when the program ends, because its writes wait for the
+/// console.
+#[cfg(windows)]
+const QUIET_END: Duration = Duration::from_millis(100);
+
 #[cfg(windows)]
 fn pty_reader_loop(shared: Arc<HolderShared>, events: Reader) {
     use crate::terminal::Event;
@@ -615,9 +627,13 @@ fn pty_reader_loop(shared: Arc<HolderShared>, events: Reader) {
 
     let mut open = true;
     let mut exit: Option<(ExitStatus, Instant)> = None;
+    let mut last_output = Instant::now();
     while let Some(wait) = tick(&shared, open) {
         match events.recv_timeout(wait) {
-            Ok(Event::Output(chunk)) => on_output(&shared, &chunk),
+            Ok(Event::Output(chunk)) => {
+                on_output(&shared, &chunk);
+                last_output = Instant::now();
+            }
             Ok(Event::End) | Err(RecvTimeoutError::Disconnected) => open = false,
             Ok(Event::Wake) | Err(RecvTimeoutError::Timeout) => {}
         }
@@ -631,7 +647,11 @@ fn pty_reader_loop(shared: Arc<HolderShared>, events: Reader) {
         }
         // The clients get the output before the exit, unless the end does not come.
         if let Some((status, at)) = exit
-            && (!open || at.elapsed() >= Duration::from_secs(2))
+            && (!open
+                || at.elapsed() >= Duration::from_secs(2)
+                || (shared.term.package
+                    && at.elapsed() >= QUIET_END
+                    && last_output.elapsed() >= QUIET_END))
         {
             open = false;
             record_exit(&shared, status);
@@ -1172,7 +1192,16 @@ fn handle_holder_request(
         HolderRequest::Forget => {
             let ok = {
                 let mut inner = shared.inner.lock();
-                inner.sm.forget()
+                let forgotten = inner.sm.forget();
+                // The exit comes after the last output. A client that ended the program and
+                // does not ask again would leave the holder until the end of its retention.
+                #[cfg(windows)]
+                let forgotten = forgotten
+                    || matches!(shared.term.try_wait(), Ok(Some(_))) && {
+                        inner.sm.forget_at_exit();
+                        true
+                    };
+                forgotten
             };
             if ok {
                 handle.push_reply(req_id, HolderReply::Ok);

@@ -14,20 +14,47 @@ In WSL on the same machine, with Zig 0.16 and the tools of `just windows setup`:
 just windows install
 ```
 
-It installs `%USERPROFILE%\.local\bin\tyttyy.exe`. Set `TYTTYY_WINDOWS_INSTALL_DIR` to a path
+It installs `%USERPROFILE%\.local\bin\tyttyy.exe` and its [ConPTY](#conpty). Set `TYTTYY_WINDOWS_INSTALL_DIR` to a path
 of WSL, such as `/mnt/c/tools`, for another folder. Programs that run continue with the old
-version, which stays as `tyttyy.exe.old.*` until a later install can delete it. In WSL,
+version, which stays as `tyttyy.exe.old.*` until a later install can delete it. The same is true
+for the folder of an older ConPTY. In WSL,
 `just install` installs the Linux version in WSL itself.
 
 `just windows check` shows what is installed and runs. `just windows uninstall` removes the
 program.
 
-In Windows, with Rust (MSVC), Zig and the Visual Studio build tools:
+In Windows, with Rust (MSVC), Zig, the Visual Studio build tools and Git Bash:
 
 ```powershell
 cargo build --release
+& "$env:ProgramFiles\Git\bin\bash.exe" scripts/fetch-conpty.sh
 copy target\release\tyttyy.exe $env:USERPROFILE\.local\bin\
+copy -Recurse -Force target\windows\x86_64-pc-windows-msvc\release\tyttyy-conpty $env:USERPROFILE\.local\bin\
 ```
+
+`just windows test` in WSL builds the tests and runs them in Windows.
+
+## ConPTY
+
+A session runs in the ConPTY of Microsoft's NuGet package `Microsoft.Windows.Console.ConPTY`
+(ADR 0006). Compared with the ConPTY of Windows 10.0.26100, it passes on sixel images and kitty
+graphics, keeps the order of the output, and gives an emoji of several code points the width of
+2 cells. The files are next to the program, in the folder of their version:
+
+```text
+tyttyy.exe
+tyttyy-conpty\1.25.260930003\conpty.dll
+tyttyy-conpty\1.25.260930003\OpenConsole.exe
+tyttyy-conpty\1.25.260930003\LICENSE.txt
+```
+
+`tyttyy.exe` uses only the version that it was built for, and searches for it only in this folder.
+When a file is missing or the package does not work, the session uses the ConPTY of Windows, and
+`holder.log` in the state directory gets a line with the reason. An antivirus program that stops
+`OpenConsole.exe` can be such a reason. The file has the signature of Microsoft.
+
+The package names Windows 10 1809 as its minimum. It was tested only on Windows 11, not on the
+versions 1809 to 1909. `third_party/conpty/README.md` tells how to change the version.
 
 ## Use from pytty on the same machine
 
@@ -84,7 +111,7 @@ The devices of `listen` do not see them, and `listen` itself refuses to run with
 So to use them from another machine, connect over SSH: the keys of administrators are in
 `%ProgramData%\ssh\administrators_authorized_keys`, which is set up once at the machine.
 The program that SSH starts must be one that ordinary programs cannot replace, such as
-`C:\Program Files\tyttyy\tyttyy.exe`.
+`C:\Program Files\tyttyy\tyttyy.exe`. Its `tyttyy-conpty` folder must be in the same protected place.
 
 Such a `tyttyy` drops the environment that it gets, which ordinary programs can change for
 the user. Its sessions have the variables of the machine, so `PATH` has no folders that
@@ -99,8 +126,10 @@ device such as a phone. It is installed once at the machine, from a PowerShell t
 started as administrator, with the Tailscale id of each device that gets these rights:
 
 ```powershell
-contrib\windows\install-admin.ps1 -Device nAbc123CNTRL -Exe target\release\tyttyy.exe
+contrib\windows\install-admin.ps1 -Device nAbc123CNTRL -Exe $env:USERPROFILE\.local\bin\tyttyy.exe
 ```
+
+The script also copies the `tyttyy-conpty` folder next to `-Exe`.
 
 The PyTTY app of a phone is a device of its own in the tailnet: use its id, not that of the
 phone. `listen-admin.log` in the folder of the program names the id of each refused device.

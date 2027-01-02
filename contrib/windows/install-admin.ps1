@@ -51,6 +51,28 @@ if (-not (Get-ItemProperty $policy -ErrorAction SilentlyContinue).LoginURL) {
 }
 
 New-Item -ItemType Directory -Force $folder | Out-Null
+# The ConPTY first, so that the new program never runs without it. Sessions that run can use
+# the folder of a version, so a folder with other files gets another name.
+$source = Join-Path (Split-Path (Resolve-Path $Exe).Path) 'tyttyy-conpty'
+$conpty = Join-Path $folder 'tyttyy-conpty'
+if ($source -ne $conpty) {
+    $versions = @(Get-ChildItem $source -Directory -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path (Join-Path $_.FullName 'conpty.dll') })
+    if (-not $versions) { Write-Warning "There is no $source. Sessions use the ConPTY of Windows." }
+    foreach ($version in $versions) {
+        $target = Join-Path $conpty $version.Name
+        $same = (Test-Path $target) -and -not (Get-ChildItem $version.FullName -File | Where-Object {
+            $file = Join-Path $target $_.Name
+            -not (Test-Path $file) -or (Get-FileHash $file).Hash -ne (Get-FileHash $_.FullName).Hash
+        })
+        if ($same) { continue }
+        New-Item -ItemType Directory -Force $conpty | Out-Null
+        $new = Join-Path $conpty ".tmp.$PID"
+        Copy-Item $version.FullName $new -Recurse
+        if (Test-Path $target) { Rename-Item $target "$($version.Name).old.$(Get-Date -Format yyyyMMddHHmmss)" }
+        Rename-Item $new $version.Name
+    }
+}
 if ((Resolve-Path $Exe).Path -ne $program) { Copy-Item $Exe $program -Force }
 Set-Content -Path $list -Value $Device -Encoding ASCII
 

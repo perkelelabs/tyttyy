@@ -1,6 +1,6 @@
 # tyttyy
 
-- Persistent headless terminal session manager: single static Rust binary, two tiers (holder + front) plus a tailnet listener
+- Persistent headless terminal session manager: single static Rust binary, two tiers (holder + front) plus a tailnet listener. On Windows, two files of Microsoft come with it (`conpty.dll` and `OpenConsole.exe`, ADR 0006)
 - Detail lives in `docs/`: [plan](PLAN.md), [protocol](docs/protocol.md), [listen](docs/listen.md), [Windows](docs/windows.md), [ADRs](docs/adr/)
 - Two tiers in one binary: one **holder** per session (`tyttyy __holder`, ADR 0001) and one **front** per client connection (`tyttyy serve`); `tyttyy listen` starts a front per tailnet connection. Keep the holder small and stable; put fast-changing transport and orchestration logic in the front
 - `src/proto.rs` is the holder and client wire contract ([protocol](docs/protocol.md)). Raise `PROTOCOL_MINOR` for additive fields or tags and ignore trailing bytes on decode; only breaking wire changes raise `PROTOCOL_MAJOR`
