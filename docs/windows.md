@@ -11,14 +11,13 @@ another machine.
 In WSL on the same machine, with Zig 0.16 and the tools of `just windows setup`:
 
 ```sh
-just windows install
+just install
 ```
 
-It installs `%USERPROFILE%\.local\bin\tyttyy.exe` and its [ConPTY](#conpty). Set `TYTTYY_WINDOWS_INSTALL_DIR` to a path
+In WSL, `just install` runs `just windows install`. It installs `%USERPROFILE%\.local\bin\tyttyy.exe` and its [ConPTY](#conpty). Set `TYTTYY_WINDOWS_INSTALL_DIR` to a path
 of WSL, such as `/mnt/c/tools`, for another folder. Programs that run continue with the old
 version, which stays as `tyttyy.exe.old.*` until a later install can delete it. The same is true
-for the folder of an older ConPTY. In WSL,
-`just install` installs the Linux version in WSL itself.
+for the folder of an older ConPTY. `just linux install` installs the Linux version in WSL itself.
 
 `just windows check` shows what is installed and runs. `just windows uninstall` removes the
 program.

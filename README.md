@@ -91,8 +91,8 @@ natively; Windows recipes cross-build with `cargo-xwin`.
 | `just clippy` | Run clippy with warnings as errors |
 | `just fmt` | Format Rust sources |
 | `just fmt-check` | List Rust files that formatting would change |
-| `just install` | Build release, install `tyttyy` for daily use, restart `tyttyy-listen` if active on Linux, and show status |
-| `just linux install` | The same as `just install` on Linux |
+| `just install` | Build release, install `tyttyy` for daily use, restart `tyttyy-listen` if active on Linux, and show status. In WSL: the same as `just windows install` |
+| `just linux install` | The same as `just install` on Linux. In WSL: install the Linux version in WSL itself |
 | `just macos install` | The same as `just install` on macOS |
 | `just windows install` | In WSL: cross-build `tyttyy.exe`, install it in Windows, and show status |
 | `just install-static` | Build and install the static `x86_64` musl binary on Linux |

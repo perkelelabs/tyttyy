@@ -82,13 +82,15 @@ fmt-check: macos::fmt-check
 [linux]
 fmt-check: linux::fmt-check
 
-# Build release and install for daily use (${TYTTYY_INSTALL_DIR:-~/.local/bin}/tyttyy)
+# Build release and install for daily use (macOS, Linux: ~/.local/bin/tyttyy; WSL: in Windows)
 [macos]
 install: macos::install
 
-# Build release and install for daily use (${TYTTYY_INSTALL_DIR:-~/.local/bin}/tyttyy)
+# Build release and install for daily use (macOS, Linux: ~/.local/bin/tyttyy; WSL: in Windows)
 [linux]
-install: linux::install
+install:
+    @if command -v wslpath > /dev/null; then target=windows; else target=linux; fi; \
+        "{{ just_executable() }}" "$target" install
 
 # Build static musl binary and install for daily use (Linux)
 [linux]
