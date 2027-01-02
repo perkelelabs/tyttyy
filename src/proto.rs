@@ -27,7 +27,7 @@ use crate::agent_log::{AgentLog, Certainty};
 use crate::osc::{BlockedKind, ProgramState, ProgramStatusReport};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 7;
+pub const PROTOCOL_MINOR: u16 = 8;
 /// The first minor version whose clients answer a ping.
 pub const PING_MINOR: u64 = 3;
 /// The first minor version with `Answer`, of fronts and of holders.
@@ -134,6 +134,9 @@ pub struct SessionSummary {
     pub has_writer: bool,
     pub viewer_count: u32,
     pub status: Option<ProgramStatusReport>,
+    /// When the work that `status` tells of last began, ended or began to need the user
+    /// (Unix time in ms). 0: not known, or a holder before 1.8.
+    pub status_unix_ms: u64,
     pub offset: u64,
     pub title: String,
     pub foreground_process: Option<String>,
@@ -150,6 +153,8 @@ pub enum SessionEvent {
     StatusChanged {
         session: String,
         status: Option<ProgramStatusReport>,
+        /// See [`SessionSummary::status_unix_ms`].
+        status_unix_ms: u64,
     },
     AttachedChanged {
         session: String,
@@ -504,6 +509,8 @@ impl Enc {
             self.str(v);
         }
     }
+    /// Without `status_unix_ms`: a client before 1.8 reads the summaries of a list one
+    /// after the other, so the message has the times at its end.
     fn summary(&mut self, s: &SessionSummary) {
         self.str(&s.id);
         self.opt_str(&s.name);
@@ -526,16 +533,22 @@ impl Enc {
             SessionEvent::Created(s) => {
                 self.u8(1);
                 self.summary(s);
+                self.u64(s.status_unix_ms);
             }
             SessionEvent::Exited { session, status } => {
                 self.u8(2);
                 self.str(session);
                 self.exit_status(*status);
             }
-            SessionEvent::StatusChanged { session, status } => {
+            SessionEvent::StatusChanged {
+                session,
+                status,
+                status_unix_ms,
+            } => {
                 self.u8(3);
                 self.str(session);
                 self.opt_status(status);
+                self.u64(*status_unix_ms);
             }
             SessionEvent::AttachedChanged {
                 session,
@@ -716,6 +729,20 @@ impl<'a> Dec<'a> {
         }
         Ok(out)
     }
+    /// The time at the end of a message, which a peer before 1.8 does not send.
+    fn status_time(&mut self) -> io::Result<u64> {
+        if self.remaining() >= 8 {
+            self.u64()
+        } else {
+            Ok(0)
+        }
+    }
+    /// A summary with its time directly after it.
+    fn timed_summary(&mut self) -> io::Result<SessionSummary> {
+        let mut summary = self.summary()?;
+        summary.status_unix_ms = self.status_time()?;
+        Ok(summary)
+    }
     fn summary(&mut self) -> io::Result<SessionSummary> {
         Ok(SessionSummary {
             id: self.str()?,
@@ -729,6 +756,7 @@ impl<'a> Dec<'a> {
             has_writer: self.bool()?,
             viewer_count: self.u32()?,
             status: self.opt_status()?,
+            status_unix_ms: 0,
             offset: self.u64()?,
             title: self.str()?,
             foreground_process: self.opt_str()?,
@@ -737,7 +765,7 @@ impl<'a> Dec<'a> {
     }
     fn event(&mut self) -> io::Result<SessionEvent> {
         match self.u8()? {
-            1 => Ok(SessionEvent::Created(self.summary()?)),
+            1 => Ok(SessionEvent::Created(self.timed_summary()?)),
             2 => Ok(SessionEvent::Exited {
                 session: self.str()?,
                 status: self.exit_status()?,
@@ -745,6 +773,7 @@ impl<'a> Dec<'a> {
             3 => Ok(SessionEvent::StatusChanged {
                 session: self.str()?,
                 status: self.opt_status()?,
+                status_unix_ms: self.status_time()?,
             }),
             4 => Ok(SessionEvent::AttachedChanged {
                 session: self.str()?,
@@ -1003,6 +1032,7 @@ impl HolderReply {
             }
             Self::Info(summary) => {
                 e.summary(summary);
+                e.u64(summary.status_unix_ms);
                 4
             }
             Self::Attached {
@@ -1112,7 +1142,7 @@ impl HolderReply {
             },
             2 => Self::Ok,
             3 => Self::Failed(d.str()?),
-            4 => Self::Info(d.summary()?),
+            4 => Self::Info(d.timed_summary()?),
             5 => Self::Attached {
                 role: d.role()?,
                 offset: d.u64()?,
@@ -1741,12 +1771,16 @@ impl ClientReply {
             }
             Self::Spawned(summary) => {
                 e.summary(summary);
+                e.u64(summary.status_unix_ms);
                 4
             }
             Self::Sessions(sessions) => {
                 e.u32(sessions.len() as u32);
                 for s in sessions {
                     e.summary(s);
+                }
+                for s in sessions {
+                    e.u64(s.status_unix_ms);
                 }
                 5
             }
@@ -1887,12 +1921,15 @@ impl ClientReply {
             },
             2 => Self::Ok,
             3 => Self::Failed(d.str()?),
-            4 => Self::Spawned(d.summary()?),
+            4 => Self::Spawned(d.timed_summary()?),
             5 => {
                 let count = d.u32()? as usize;
                 let mut sessions = Vec::with_capacity(count.min(1024));
                 for _ in 0..count {
                     sessions.push(d.summary()?);
+                }
+                for session in &mut sessions {
+                    session.status_unix_ms = d.status_time()?;
                 }
                 Self::Sessions(sessions)
             }
@@ -2010,6 +2047,7 @@ mod tests {
                 )
                 .unwrap(),
             ),
+            status_unix_ms: 1_766_000_123_456,
             offset: 4096,
             title: "tyttyy".into(),
             foreground_process: Some("cargo".into()),
@@ -2041,6 +2079,45 @@ mod tests {
         // Forward compatibility: trailing bytes must be ignored.
         body.extend_from_slice(b"extra-future-field");
         assert_eq!(ClientReply::decode(tag, &body).unwrap(), Some(creply));
+    }
+
+    /// A peer before 1.8 ends these messages without the time.
+    #[test]
+    fn messages_without_the_status_time_decode() {
+        let old = |s: SessionSummary| SessionSummary {
+            status_unix_ms: 0,
+            ..s
+        };
+        let two = vec![sample_summary(), sample_summary()];
+        let (tag, body) = ClientReply::Sessions(two.clone()).encode();
+        assert_eq!(
+            ClientReply::decode(tag, &body).unwrap(),
+            Some(ClientReply::Sessions(two.clone()))
+        );
+        assert_eq!(
+            ClientReply::decode(tag, &body[..body.len() - 16]).unwrap(),
+            Some(ClientReply::Sessions(two.into_iter().map(old).collect()))
+        );
+
+        let (tag, body) = HolderReply::Info(sample_summary()).encode();
+        assert_eq!(
+            HolderReply::decode(tag, &body[..body.len() - 8]).unwrap(),
+            Some(HolderReply::Info(old(sample_summary())))
+        );
+
+        let event = |status_unix_ms| {
+            ClientReply::Event(SessionEvent::StatusChanged {
+                session: "s".into(),
+                status: sample_summary().status,
+                status_unix_ms,
+            })
+        };
+        let (tag, body) = event(5).encode();
+        assert_eq!(ClientReply::decode(tag, &body).unwrap(), Some(event(5)));
+        assert_eq!(
+            ClientReply::decode(tag, &body[..body.len() - 8]).unwrap(),
+            Some(event(0))
+        );
     }
 
     #[test]
