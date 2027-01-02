@@ -295,6 +295,11 @@ fn start_terminal(cfg: &HolderConfig) -> io::Result<Started> {
     if cfg.adopt.is_some() {
         return Err(io::Error::other("adopt: not possible on Windows"));
     }
+    // CREATE_NEW_PROCESS_GROUP turns Ctrl+C off for the holder, and its programs inherit that.
+    // SAFETY: without a function it only sets this flag of the process.
+    if unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0) } == 0 {
+        return Err(context("turn Ctrl+C on")(io::Error::last_os_error()));
+    }
     let env = session_env(cfg);
     let (term, reader) = Terminal::spawn(&cfg.command, cfg.cwd.as_deref(), &env, cfg.size)
         .map_err(context("spawn"))?;

@@ -100,6 +100,22 @@ impl Client {
     }
 }
 
+/// Waits for the end of a holder that got `Forget`, and removes its state.
+fn end(client: Client, socket: &Path, state: &Path) {
+    // A holder stays as long as it has a client.
+    client
+        .writer
+        .shutdown(std::net::Shutdown::Both)
+        .expect("close");
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while socket.symlink_metadata().is_ok() {
+        assert!(Instant::now() < deadline, "the holder did not end");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_dir_all(state);
+}
+
 #[test]
 fn session_outlives_its_client() {
     let state = std::env::temp_dir().join(format!("tyttyy-test-{}", std::process::id()));
@@ -151,16 +167,49 @@ fn session_outlives_its_client() {
     assert_eq!(code, Some(3));
 
     second.send(HolderRequest::Forget);
-    // A holder stays as long as it has a client.
-    second
-        .writer
-        .shutdown(std::net::Shutdown::Both)
-        .expect("close");
-    drop(second);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while socket.symlink_metadata().is_ok() {
-        assert!(Instant::now() < deadline, "the holder did not end");
-        thread::sleep(Duration::from_millis(50));
-    }
-    let _ = std::fs::remove_dir_all(&state);
+    end(second, &socket, &state);
+}
+
+/// The flags that start the holder must not turn Ctrl+C off for the programs in the session.
+#[test]
+fn ctrl_c_ends_the_program_in_the_foreground() {
+    let state = std::env::temp_dir().join(format!("tyttyy-ctrl-c-{}", std::process::id()));
+    std::fs::create_dir_all(state.join("sessions")).expect("state");
+    let id = "0123456789abcdee";
+    let args: Vec<String> = [
+        "__holder",
+        "--id",
+        id,
+        "--state-dir",
+        state.to_str().expect("path"),
+        "--rows",
+        "24",
+        "--cols",
+        "80",
+        "--",
+        "cmd.exe",
+        "/d",
+    ]
+    .map(String::from)
+    .to_vec();
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_tyttyy"));
+    holder::spawn_detached_holder(&exe, &args, &state.join("holder.log")).expect("holder");
+    let socket = tyttyy::paths::socket_path(&state, id);
+    let mut client = Client::connect(&socket);
+    client.attach();
+    client.expect(">");
+    client.type_line(1, "ping -n 90 127.0.0.1");
+    client.expect("TTL");
+    client.send(HolderRequest::Input {
+        seq: 2,
+        data: vec![3],
+    });
+    client.type_line(3, "set /a 4000+242");
+    client.expect("4242");
+    client.type_line(4, "exit");
+    client.until("Exited", |_, reply| {
+        matches!(reply, HolderReply::Event(SessionEvent::Exited { .. })).then_some(())
+    });
+    client.send(HolderRequest::Forget);
+    end(client, &socket, &state);
 }
