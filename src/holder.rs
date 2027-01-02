@@ -189,13 +189,17 @@ struct HolderShared {
     term: Terminal,
     #[cfg(unix)]
     adopted: bool,
+    #[cfg(unix)]
     reader_pause: Mutex<ReaderPause>,
+    #[cfg(unix)]
     reader_cv: Condvar,
     shutdown: AtomicBool,
     next_client_id: AtomicU64,
     inner: Mutex<HolderInner>,
 }
 
+/// A handoff stops the reader thread. Windows has no handoff.
+#[cfg(unix)]
 #[derive(Default)]
 struct ReaderPause {
     requester: Option<u64>,
@@ -204,6 +208,7 @@ struct ReaderPause {
 
 impl HolderShared {
     // Keep ownership of the PTY until the whole handoff reply is on the socket.
+    #[cfg(unix)]
     fn pause_for_handoff(&self) -> bool {
         let mut pause = self.reader_pause.lock();
         while pause.requester.is_some() && !self.shutdown.load(Ordering::Relaxed) {
@@ -506,7 +511,9 @@ fn start_session(
         term: started.term,
         #[cfg(unix)]
         adopted: started.adopted,
+        #[cfg(unix)]
         reader_pause: Mutex::new(ReaderPause::default()),
+        #[cfg(unix)]
         reader_cv: Condvar::new(),
         shutdown: AtomicBool::new(false),
         next_client_id: AtomicU64::new(1),
@@ -948,10 +955,13 @@ fn serve_client(
     cleanup_client(&shared, client_id, &handle);
     let _ = writer_thread.join();
     // Also covers a writer that failed on an earlier frame with the handoff still queued.
-    let mut pause = shared.reader_pause.lock();
-    if pause.requester == Some(client_id) {
-        pause.requester = None;
-        shared.reader_cv.notify_all();
+    #[cfg(unix)]
+    {
+        let mut pause = shared.reader_pause.lock();
+        if pause.requester == Some(client_id) {
+            pause.requester = None;
+            shared.reader_cv.notify_all();
+        }
     }
 }
 

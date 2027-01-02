@@ -10,13 +10,14 @@ use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use crate::json::Json;
 
 /// The largest part of a file that is read here: the start, or a small state file.
 const MAX_HEAD: u64 = 1 << 20;
 /// Programs that can run an agent as a script.
+#[cfg(unix)]
 const RUNTIMES: [&str; 4] = ["node", "bun", "deno", "python3"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,6 +338,7 @@ impl Process {
 }
 
 /// The agent that a command line starts, also through a runtime such as `node`.
+#[cfg(unix)]
 fn agent_of(name: &str, args: &[String]) -> Option<&'static str> {
     let base = |path: &str| {
         let name = path.rsplit('/').next().unwrap_or(path);
@@ -356,6 +358,7 @@ fn agent_of(name: &str, args: &[String]) -> Option<&'static str> {
 
 /// The agent nearest to the leader of its process group: a wrapper such as `env` can be the
 /// leader, and an agent can start another one.
+#[cfg(unix)]
 fn nearest(
     leader: u32,
     parents: &HashMap<u32, u32>,
@@ -379,6 +382,7 @@ fn nearest(
 #[cfg(target_os = "linux")]
 mod process {
     use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
 
     /// The parent, the group and the start of a process.
     fn stat(pid: u32) -> Option<(u32, u32, String)> {
@@ -448,6 +452,7 @@ mod process {
 mod process {
     use super::*;
     use std::process::{Command, Stdio};
+    use std::time::Duration;
 
     fn output(program: &str, args: &[&str]) -> String {
         let output = Command::new(program)
