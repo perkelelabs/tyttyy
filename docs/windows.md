@@ -31,8 +31,13 @@ copy target\release\tyttyy.exe $env:USERPROFILE\.local\bin\
 
 ## Use from pytty on the same machine
 
-`pytty` on Windows does not start `tyttyy` for its own tabs. Add the machine as a host in
-`%APPDATA%\pytty\config.toml`, with the full path of the program:
+`pytty` on Windows runs its own tabs in `tyttyy` when it finds `tyttyy.exe` in
+`%USERPROFILE%\.local\bin` or on `PATH`. It needs no setting. Start `pytty` again after the first
+install. The setting `[restore] processes = false` turns it off. A `pytty` with administrator
+rights does not use `tyttyy`.
+
+An older `pytty` needs the machine as a host in `%APPDATA%\pytty\config.toml`. Remove this entry
+when you update `pytty`, because it shows the same sessions a second time:
 
 ```toml
 [[hosts]]

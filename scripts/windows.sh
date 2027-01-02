@@ -62,15 +62,11 @@ install_exe() {
     echo "installed $dest"
     remove_old
     echo "Holders and listeners that run continue with the old version."
-    cat <<END
-
-To use it in pytty on this Windows, add this to %APPDATA%\\pytty\\config.toml:
-
-[[hosts]]
-name = "windows"
-transport = ['$(wslpath -w "$dest")', "serve"]
-
-END
+    if [[ -n "${TYTTYY_WINDOWS_INSTALL_DIR:-}" ]]; then
+        echo "pytty on this Windows uses it for its tabs when the folder is on PATH."
+    else
+        echo "pytty on this Windows uses it for its tabs from its next start."
+    fi
 }
 
 check() {
